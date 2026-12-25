@@ -1,0 +1,24 @@
+{
+  "schema": "score2audio-review-v2",
+  "sourceSha256": "42c57c2473384f40d765a35fd9dce3a99fb004a9cde3a4f192691f83c92727cd",
+  "pages": [
+    [
+      6,
+      2
+    ],
+    [
+      6,
+      2
+    ]
+  ],
+  "tempoCandidates": [
+    {
+      "ordinal": 1,
+      "quarterBpm": 72
+    },
+    {
+      "ordinal": 3,
+      "quarterBpm": 96
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "schema": "score2audio-tempo-patch-v1",
+  "pdfSha256": "aa402f78dcb6e7126515343f2a1a8b3765d3eab47726cb6d3609f90975d1b1fd",
+  "referenceSha256": "24b681e1be6106c54ad088a7743bb53e61478a68be940ab790e0f655a6b07c02",
+  "musicxmlSha256": "d87f67add553cba667f03469a54620c5115592d3037b388d6bc06cd396d955cb",
+  "operations": [
+    {
+      "ordinal": 1,
+      "quarterBpm": 72,
+      "offsetNumerator": 0,
+      "offsetDenominator": 1
+    },
+    {
+      "ordinal": 3,
+      "quarterBpm": 96,
+      "offsetNumerator": 2,
+      "offsetDenominator": 1
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "schema": "score2audio-review-v2",
+  "sourceSha256": "f67113310231345c76bb286237235a30b94b0d56dc62098ac303c0d0c7c75eef",
+  "layout": "known synthetic fixture",
+  "tempoCoverage": "not_supported",
+  "pages": [
+    [
+      6,
+      2
+    ],
+    [
+      6,
+      2
+    ]
+  ],
+  "tempoCandidates": []
+}

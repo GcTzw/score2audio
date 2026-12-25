@@ -1,0 +1,33 @@
+{
+  "status": "reviewed",
+  "reviewStatus": "unverified",
+  "reviewNote": "核對音高、節奏、全部頁面、反覆及跳段；成功只代表轉換完成。",
+  "source": "recognized.musicxml",
+  "format": "mp3",
+  "requestedFallbackTempo": 88,
+  "pdfDpi": null,
+  "engines": {
+    "audiveris": null,
+    "musescore": null
+  },
+  "measureCount": 4,
+  "recognizedScore": "recognized.musicxml",
+  "qualityIssues": [
+    {
+      "Code": "TEMPO_MARK_REVIEW",
+      "Measure": "1",
+      "Page": 1,
+      "Detail": "原譜第 1 個小節疑似有 ♩＝72；MusicXML 該節未見同值，請確認數值及起拍。"
+    },
+    {
+      "Code": "TEMPO_MARK_REVIEW",
+      "Measure": "3",
+      "Page": 2,
+      "Detail": "原譜第 3 個小節疑似有 ♩＝96；MusicXML 該節未見同值，請確認數值及起拍。"
+    }
+  ],
+  "referenceCompared": true,
+  "qualityIssueCount": 2,
+  "exitCode": 0,
+  "elapsedSeconds": 0.056
+}

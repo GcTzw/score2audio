@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-__JS_HASH__'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>並排校譜 · Score2Audio</title>
+<style>__STYLE__</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap topinner"><div><span class="brand-mark" aria-hidden="true">♫</span><span class="brand">Score2Audio</span><span class="edition">/ 校譜預覽</span></div><span class="local"><span aria-hidden="true"></span>離線 · 原檔不變</span></div>
+</header>
+<main class="wrap">
+  <section class="hero"><div class="kicker">PIANO SCORE REVIEW</div><h1>並排校譜</h1>
+    <p id="score-name" class="score-name"></p>
+    <p class="muted" id="binding"></p>
+  </section>
+  <section class="workspace" id="workspace">
+    <aside class="rail" aria-label="疑點清單">
+      <div class="rail-title"><h2>疑點清單</h2><span class="count" id="issue-count"></span></div>
+      <div class="issue-list" id="issues"></div>
+      <p class="hint">用上一處、下一處切換，或按方向鍵 ← →。</p>
+    </aside>
+    <section class="stage" aria-labelledby="issue-label">
+      <div class="stage-heading">
+        <div><div class="kicker" id="ordinal"></div><h2 id="issue-label"></h2></div>
+        <div class="nav"><button id="prev" type="button">← 上一處</button><button id="next" type="button">下一處 →</button></div>
+      </div>
+      <p id="detail" class="detail" aria-live="polite"></p>
+      <div class="panes">
+        <figure>
+          <figcaption><span class="marker left-marker" aria-hidden="true">A</span><span>原譜 PDF</span></figcaption>
+          <p id="left-note" class="pane-note"></p>
+          <div class="sheet"><img id="left-img" alt="原譜小節，綠框是需要核對的位置" hidden><p id="left-empty" class="empty">沒有可信的位置</p></div>
+        </figure>
+        <figure>
+          <figcaption><span class="marker right-marker" aria-hidden="true">B</span><span>辨識結果</span></figcaption>
+          <p id="right-note" class="pane-note"></p>
+          <div class="sheet"><img id="right-img" alt="MuseScore 排版的辨識小節，綠框是需要核對的位置" hidden><p id="right-empty" class="empty">沒有可信的位置</p></div>
+        </figure>
+      </div>
+      <section id="editor" class="editor" hidden>
+        <div><div class="kicker">TEMPO PATCH</div><h3>預覽速度修正</h3></div>
+        <p id="tempoChange"></p>
+        <label for="onset">依左邊原譜，選擇開始位置</label>
+        <select id="onset"><option value="">請先核對原譜，再選位置</option></select>
+        <div class="edit-actions"><button id="stagePatch" type="button" disabled>確認這一處</button><button id="undoPatch" type="button" hidden>撤銷這一處</button></div>
+      </section>
+      <section id="patchTray" class="tray" hidden>
+        <div><h3>已確認的修正</h3><ol id="patchList"></ol></div>
+        <button id="exportPatch" type="button">下載修正單</button>
+      </section>
+      <div class="stage-footer"><span>綠框標示整個小節，不代表已找到哪一顆錯音。上、下譜表可一起核對。</span>
+        <button id="zoom" type="button">放大對照</button>
+      </div>
+    </section>
+  </section>
+  <section id="empty" class="all-clear" hidden><h2>這次沒有疑點</h2><p>僅代表已開啟的檢查沒報錯，不是逐音校驗。原譜和 MusicXML 都沒有被修改。</p></section>
+  <footer>這個 HTML 包含原譜裁圖，請和樂譜一起保管。它不會連到外部服務，也不會修改原檔。確認的項目會另存成 JSON 修正單。</footer>
+</main>
+<dialog id="large"><div class="dialog-heading"><h2>放大對照</h2><button type="button" id="close">關閉 Esc</button></div><div class="zoom-panes" id="zoom-panes"></div></dialog>
+<script id="payload" type="application/json">__PAYLOAD__</script>
+<script>__JS__</script>
+</body></html>
