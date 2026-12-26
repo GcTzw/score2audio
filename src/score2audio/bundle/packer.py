@@ -127,6 +127,17 @@ def _extract_source_boxes(pdf_path: Path) -> list[CropBox] | None:
                             xs[-1] = x
                         else:
                             xs.append(x)
+                    if len(xs) > 2 and xs[1] - x0 < 65:
+                        # The opening repeat barline to the right of clef/key/time is not
+                        # a separate measure. Require SMuFL repeat dots to its right.
+                        first = xs[1]
+                        dots = [
+                            c["x0"]
+                            for c in page.chars
+                            if c["text"] == "\ue044" and yt - 5 < c["top"] < yb + 18
+                        ]
+                        if any(0 < x - first < 6 for x in dots) and not any(0 < first - x < 8 for x in dots):
+                            xs.pop(1)
                     for a, b in zip(xs, xs[1:]):
                         out.append(CropBox(page.page_number - 1, a, yt, b, yb))
         return out or None

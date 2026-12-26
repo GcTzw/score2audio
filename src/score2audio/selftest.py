@@ -239,9 +239,11 @@ def run_selftest(
             )
             audit_job(ws)
             bundle, _, zip_p = pack_job(ws, musescore_exe=ms_path, create_zip=True)
+            n_src = sum(1 for i in bundle.items if i.source_crop_path)
+            n_ren = sum(1 for i in bundle.items if i.rendered_crop_path)
             with_both_crops = [i for i in bundle.items if i.source_crop_path and i.rendered_crop_path]
             if not with_both_crops:
-                return "failed", "未成功產生原譜與 MuseScore 雙邊裁圖。"
+                return "failed", f"未成功產生原譜與 MuseScore 雙邊裁圖（source={n_src}, rendered={n_ren}）。"
             html_out = panel_job(ws, musescore_exe=ms_path)
             if not html_out.is_file() or "data:image/png;base64," not in html_out.read_text(encoding="utf-8"):
                 return "failed", "離線 HTML 面板未嵌入 PNG 裁圖。"
