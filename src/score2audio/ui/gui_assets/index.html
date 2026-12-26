@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content="Score2Audio v2 本機樂譜轉音檔工作站：五線譜 PDF 與 MusicXML 確定性稽核、雙邊裁圖、AI 受控補丁與音檔渲染驗證。" />
+  <meta name="s2a-token" content="__S2A_TOKEN__" />
+  <title>Score2Audio v2 · 本機樂譜轉音檔工作站</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <header class="topbar" id="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">♪</div>
+      <div>
+        <h1>Score2Audio</h1>
+        <p class="brand-sub">v__S2A_VERSION__ · 本機離線樂譜轉音檔工作站</p>
+      </div>
+    </div>
+
+    <div class="engine-bar" id="engineBar" aria-label="本機引擎狀態"></div>
+
+    <div class="topbar-actions">
+      <button class="btn ghost" id="btnDoctor" type="button">環境診斷</button>
+      <button class="btn ghost" id="btnSelftest" type="button">一鍵自測</button>
+    </div>
+  </header>
+
+  <div class="studio-shell">
+    <aside class="sidebar" aria-label="工作紀錄">
+      <div class="sidebar-head">
+        <button class="btn primary full" id="btnNewJob" type="button">＋ 新增樂譜轉換</button>
+      </div>
+      <div class="sidebar-label">工作紀錄</div>
+      <div class="job-list" id="jobList"></div>
+      <div class="sidebar-foot" id="workspaceFoot"></div>
+    </aside>
+
+    <main class="workspace" id="workspace">
+      <!-- Live progress banner -->
+      <div class="task-banner hidden" id="taskBanner" role="status" aria-live="polite">
+        <span class="spinner" aria-hidden="true"></span>
+        <span id="taskBannerText">處理中...</span>
+      </div>
+
+      <!-- View 1: New Job / Ingest -->
+      <section class="view" id="viewIngest">
+        <div class="view-header">
+          <h2>匯入樂譜開始轉換</h2>
+          <p class="muted">拖放 PDF、MusicXML 或 MXL 檔案即可開始。所有檔案均保留於本機工作目錄，不會上傳完整原譜。</p>
+        </div>
+
+        <div class="surface">
+          <div class="dropzone" id="mainDropzone" tabindex="0" role="button" aria-label="點擊或拖放樂譜檔案">
+            <input type="file" id="mainFileInput" accept=".pdf,.musicxml,.xml,.mxl" class="sr-only" />
+            <div class="dropzone-title">拖放樂譜檔案到這裡，或點擊選擇檔案</div>
+            <div class="dropzone-hint">支援 .pdf（上限 100 MiB）、.musicxml / .xml / .mxl（上限 32 MiB）</div>
+            <div class="file-chip hidden" id="mainFileChip"></div>
+          </div>
+
+          <div class="form-row">
+            <label class="field">
+              <span>OMR 辨識引擎（僅 PDF）</span>
+              <select id="omrEngine">
+                <option value="audiveris" selected>Audiveris（主力推薦）</option>
+                <option value="homr">homr（選配第二引擎）</option>
+                <option value="oemer">oemer（選配第二引擎）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>PDF 解析度（DPI）</span>
+              <select id="pdfDpi">
+                <option value="300" selected>300 DPI（標準）</option>
+                <option value="350">350 DPI</option>
+                <option value="400">400 DPI（細密總譜）</option>
+              </select>
+            </label>
+            <label class="field checkbox-field">
+              <input type="checkbox" id="autoVectorRef" checked />
+              <span>自動擷取向量原譜音頭對照</span>
+            </label>
+          </div>
+
+          <details class="advanced-box">
+            <summary>進階選配：附帶原譜 PDF 或外部對照檔（選填）</summary>
+            <div class="form-row">
+              <label class="field">
+                <span>對應原譜 PDF（僅 MusicXML 輸入時使用）</span>
+                <input type="file" id="sourcePdfInput" accept=".pdf" />
+              </label>
+              <label class="field">
+                <span>音頭／速度對照 JSON（reference.json）</span>
+                <input type="file" id="refJsonInput" accept=".json" />
+              </label>
+            </div>
+          </details>
+
+          <div class="action-bar">
+            <button class="btn primary lg" id="btnStartIngest" type="button" disabled>開始匯入並稽核</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 2: Active Job Studio -->
+      <section class="view hidden" id="viewJob">
+        <div class="job-header">
+          <div>
+            <h2 id="jobTitle">工作詳情</h2>
+            <p class="muted mono" id="jobMeta"></p>
+          </div>
+          <div class="job-header-actions">
+            <span class="state-tag" id="jobStateTag">INGESTED</span>
+          </div>
+        </div>
+
+        <ol class="stepper" id="jobStepper" aria-label="流程進度">
+          <li data-step="1"><span>1</span> 匯入辨識</li>
+          <li data-step="2"><span>2</span> 稽核與裁圖</li>
+          <li data-step="3"><span>3</span> 補丁與語意</li>
+          <li data-step="4"><span>4</span> 渲染與試聽</li>
+        </ol>
+
+        <!-- Stage 2: Audit & Side-by-side Crops -->
+        <div class="surface" id="cardAudit">
+          <div class="surface-head">
+            <div>
+              <h3>確定性稽核與並排裁圖</h3>
+              <p class="muted" id="auditSummaryText"></p>
+            </div>
+            <div class="btn-group">
+              <button class="btn secondary" id="btnPack" type="button">產生雙邊裁圖與檢核包</button>
+              <a class="btn ghost hidden" id="linkDownloadZip" href="#">下載 AI 檢核包 (.zip)</a>
+              <a class="btn ghost hidden" id="linkOpenPanel" href="#" target="_blank" rel="noopener">開啟離線審核頁</a>
+            </div>
+          </div>
+          <div class="metric-strip" id="auditMetrics"></div>
+          <div class="issue-list" id="issueList"></div>
+        </div>
+
+        <!-- Stage 3: AI / Human Patch & Performance Semantics -->
+        <div class="surface" id="cardPatch">
+          <div class="surface-head">
+            <div>
+              <h3>套用受控補丁與演奏語意檢查</h3>
+              <p class="muted">貼上或上傳 score2audio-patch-v1 JSON；所有變更皆經 SHA-256 綁定、拍值守恆與八度配對把關。</p>
+            </div>
+            <div class="btn-group">
+              <button class="btn ghost" id="btnSemantics" type="button">檢查演奏語意摘要</button>
+            </div>
+          </div>
+
+          <div class="patch-controls">
+            <label class="field">
+              <span>從檔案載入補丁（.json）</span>
+              <input type="file" id="patchFileInput" accept=".json" />
+            </label>
+            <label class="field">
+              <span>自動套用信心門檻：<strong id="confValue">0.85</strong></span>
+              <input type="range" id="minConfidence" min="0" max="1" step="0.05" value="0.85" />
+            </label>
+            <label class="field checkbox-field">
+              <input type="checkbox" id="requireHuman" />
+              <span>僅審查不自動套用（交由人工核准）</span>
+            </label>
+          </div>
+
+          <label class="field">
+            <span>或直接貼上補丁 JSON</span>
+            <textarea id="patchTextarea" rows="6" class="mono" placeholder='{"schema_version": "score2audio-patch-v1", ...}'></textarea>
+          </label>
+
+          <div class="action-bar">
+            <button class="btn secondary" id="btnApplyPatch" type="button">驗證並套用補丁</button>
+          </div>
+          <div class="result-box hidden" id="patchResultBox"></div>
+          <div class="semantics-box hidden" id="semanticsBox"></div>
+        </div>
+
+        <!-- Stage 4: Render & Audio Verification -->
+        <div class="surface" id="cardRender">
+          <div class="surface-head">
+            <div>
+              <h3>渲染音檔與播放驗證</h3>
+              <p class="muted">透過 MuseScore 4 輸出音檔，並以連音 MIDI 前置與 FFmpeg 音量偵測確認非靜音。</p>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label class="field">
+              <span>輸出格式</span>
+              <select id="renderFormat">
+                <option value="mp3" selected>MP3（輕量試聽）</option>
+                <option value="wav">WAV（無損 PCM）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>預設速度（BPM，原譜無標記時套用）</span>
+              <input type="number" id="renderTempo" min="20" max="300" value="88" />
+            </label>
+            <label class="field checkbox-field">
+              <input type="checkbox" id="renderStrict" checked />
+              <span>嚴格模式（有未解疑點時停止輸出）</span>
+            </label>
+          </div>
+
+          <div class="action-bar">
+            <button class="btn primary lg" id="btnRender" type="button">渲染音檔並驗證</button>
+          </div>
+
+          <div class="audio-stage hidden" id="audioStage">
+            <div class="audio-meta" id="audioMeta"></div>
+            <audio id="audioPlayer" controls preload="metadata"></audio>
+            <div class="action-bar">
+              <a class="btn secondary" id="linkDownloadAudio" href="#">下載音檔</a>
+              <a class="btn ghost hidden" id="linkDownloadMidi" href="#">下載 MIDI</a>
+            </div>
+          </div>
+          <div class="result-box hidden" id="renderResultBox"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal for Doctor / SelfTest / Image Zoom -->
+  <div class="modal-backdrop hidden" id="modalBackdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modalTitle">視窗</h3>
+        <button class="btn ghost sm" id="btnCloseModal" type="button" aria-label="關閉">✕</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>
