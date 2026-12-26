@@ -26,6 +26,7 @@ from score2audio.pipeline import (
     semantics_job,
     watch_job,
 )
+from score2audio.selftest import run_selftest
 from score2audio.workspace import JobWorkspace, new_job_id
 
 
@@ -61,6 +62,44 @@ def doctor(as_json: bool, no_probe: bool) -> None:
     missing_pkgs = [p for p in rep.optional_packages if not p.installed]
     if missing_pkgs:
         click.echo("Optional Python extras not installed: " + ", ".join(f"{p.name}[{p.extra}]" for p in missing_pkgs))
+
+
+@cli.command()
+@click.option("--fixtures", "fixtures_dir", type=click.Path(path_type=Path), default=None, help="Path to tests/fixtures directory.")
+@click.option("--musescore", type=click.Path(path_type=Path), default=None)
+@click.option("--ffmpeg", type=click.Path(path_type=Path), default=None)
+@click.option("--audiveris", type=click.Path(path_type=Path), default=None)
+@click.option("--include-omr", is_flag=True, help="Also test real Audiveris PDF OMR transcription.")
+@click.option("--out", "out_report", type=click.Path(path_type=Path), default=None, help="Save JSON report to path.")
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+def selftest(
+    fixtures_dir: Path | None,
+    musescore: Path | None,
+    ffmpeg: Path | None,
+    audiveris: Path | None,
+    include_omr: bool,
+    out_report: Path | None,
+    as_json: bool,
+) -> None:
+    """Run real-engine cross-platform verification (MuseScore 4, FFmpeg, crops, optional Audiveris)."""
+    rep = run_selftest(
+        fixtures_dir=fixtures_dir,
+        musescore_exe=musescore,
+        ffmpeg_exe=ffmpeg,
+        audiveris_exe=audiveris,
+        include_omr=include_omr,
+        out_report=out_report,
+    )
+    if as_json:
+        click.echo(rep.model_dump_json(indent=2))
+    else:
+        click.echo(f"Score2Audio SelfTest ({rep.doctor.os_name}/{rep.doctor.arch}) -> {rep.overall.upper()}")
+        for chk in rep.checks:
+            click.echo(f"  [{chk.status.upper():7s}] {chk.name:28s} ({chk.elapsed_sec:.2f}s) {chk.detail}")
+        if out_report:
+            click.echo(f"Report saved: {out_report}")
+    if rep.overall == "failed":
+        sys.exit(ExitCode.AUDIT_OR_OMR_BLOCKED)
 
 
 @cli.command()
