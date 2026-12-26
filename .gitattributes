@@ -1,0 +1,3 @@
+# Preserve exact bytes of test fixtures so SHA-256 bindings match identically on Windows, macOS, and Linux.
+tests/fixtures/** -text
+skills/score2audio/references/*.json text eol=lf
