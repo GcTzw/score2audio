@@ -1,41 +1,69 @@
-# Score2Audio｜譜到聲
+# Score2Audio v2｜譜到聲
 
-將使用者提供的五線譜 PDF 轉換成 MusicXML 與演奏音檔，並逐步驗證音高、節奏、表情及播放結果。**本機優先**：私人樂譜與錄音留在本機，不需上傳到網站。此版本是實驗預覽，不能保證任意 PDF 或真人表情完全一致。
+本機優先、跨平台（Windows / macOS / Linux）的五線譜轉驗證音檔工具鏈，透過**確定性工具轉譯／驗收**與**可重複使用的 AI Agent Skill 主動視覺及樂理補強**交錯協作，在不將私人整份 PDF 上傳雲端的前提下提升轉譜精準度。
 
-## 專案結構
+完整設計規格見 [docs/Score2Audio-v2-SDD.md](docs/Score2Audio-v2-SDD.md)。
 
-| 目錄 | 功能 |
-| --- | --- |
-| [engine](engine/README.md) | .NET 8 CLI v0.3.1，Audiveris PDF 辨識、MusicXML 檢查、MuseScore 音訊匯出及連音群前置檢查 |
-| [review-panel](review-panel/README.md) | 離線 HTML 並排檢核與具來源依據的速度修正 |
-| [playback-review](playback-review/README.md) | r2 自動續跑、MIDI 獨立標準與播放驗收 |
-| [Audio Review A2](playback-review/AUDIO-REVIEW.md) | 本機參考音檔比對、音域與雙向對齊覆蓋率 |
-| [docs](docs/Score2Audio-SRS.md) | 原始需求與規劃 |
+## 核心特色
 
-## Windows 開發者快速開始
+- **單一純 Python 3.11+ 架構**：移除舊版 `.NET 8` 雙棧依賴與重複程式碼，收斂為統一 `score2audio` CLI 與選配本機 MCP Server。
+- **Windows ＋ macOS 一等公民**：自動探測兩大平台的 `MuseScore 4`、`Audiveris`、`FFmpeg` 與選配副 OMR 引擎路徑，內建 `score2audio doctor --json` 環境健檢。
+- **確定性護欄守門**：SHA-256 檔案指紋綁定、不可變工作版本庫、向量 PDF（MuseScore / Doremi / SMuFL）與雙 OMR 差異定位、連音群 MIDI 前置檢查、MIDI Oracle v2 與 A2 音域／雙向覆蓋率比對。
+- **受控宣告式補丁（`score2audio-patch-v1`）**：AI 不直接自由改寫 MusicXML，只能透過白名單操作＋`before` 樂觀鎖＋小節拍數守恆驗證套用；低信心或衝突自動轉交離線並排 HTML 人工拍板。
+- **本地 Agent Skill 優先**：內建 [`skills/score2audio/SKILL.md`](skills/score2audio/SKILL.md)（含自動產生的 JSON Schema 與錯誤碼對照），可直接交由支援本機工具的訂閱型 AI（Antigravity、Gemini CLI、Claude Code、Codex CLI 等）重複執行。
 
-安裝 .NET 8 SDK、Python 3.11+、Audiveris、MuseScore Studio 4、FFmpeg。安裝相依元件後可離線處理樂譜。
+## 快速安裝（Windows / macOS / Linux）
 
-```powershell
-dotnet publish engine/src/score2audio.csproj -c Release -r win-x64 --self-contained false -o engine/bin
-py -m pip install -r review-panel/requirements.txt
-py -m pip install -r playback-review/requirements-audio-review.txt
-.\engine\bin\score2audio.exe --help
+需要 Python 3.11+，以及本機外部引擎 **MuseScore Studio 4**、**FFmpeg**，轉 PDF 另需 **Audiveris**（可選搭 `homr` 或 `oemer` 作為第二 OMR 引擎）。
+
+```bash
+# 基本安裝（核心 CLI、規則引擎、補丁引擎、MIDI Oracle、離線面板）
+uv pip install -e .
+
+# 完整建議安裝（含向量 PDF 解析／裁圖、A2 音訊比對、本機 MCP Server）
+uv pip install -e ".[all]"
+
+# 選配第二 OMR 引擎（掃描譜雙引擎交叉比對）
+uv pip install -e ".[alt-omr-homr]"   # 或 .[alt-omr-oemer]
+
+# 檢查跨平台環境與外部引擎路徑
+score2audio doctor
 ```
 
-依 [engine README](engine/README.md) 和 [review-panel README](review-panel/README.md) 設定本機工具路徑，先使用附帶的自製測試譜。再使用 [playback-review README](playback-review/README.md) 的自動續跑指令（從 playback-review 目錄執行，設定實際 exe 路徑）。音訊比較可選用本機使用者有權使用的固定參考檔；不擷取網站錄音。
+## 常用指令（工具 × AI 混合閉環）
 
-```powershell
-py playback-review/tests/test_alignment_coverage.py
+```bash
+# 1. 匯入 PDF / MusicXML 到不可變工作目錄（掃描譜可加 --alt-omr homr）
+score2audio ingest "score.pdf" --job "./job-01" --json
+
+# 2. 確定性初篩（八度線、音頭對照、合併小節、連音提醒、雙引擎差異）
+score2audio audit "./job-01" --json
+
+# 3. 切出疑點小節局部裁圖與 XML 片段（不含整份 PDF）
+score2audio pack "./job-01" --json
+
+# 4. 驗證並原子套用 AI（或人工）產出的 score2audio-patch-v1 補丁
+score2audio apply "./job-01" --patch "./patch.json" --min-confidence 0.85 --json
+
+# 5. 匯出演奏語意摘要供 AI 第二輪審查（反覆、速度、踏板、歌詞／力度混淆）
+score2audio semantics "./job-01" --json
+
+# 6. MIDI 前置檢查、MuseScore 渲染與分層驗收
+score2audio render "./job-01" --format mp3 --strict --json
+
+# 若需人工拍板：產生零外部連線的離線並排 HTML，或啟動 inbox/ 自動續跑
+score2audio panel "./job-01" --patch "./patch.json"
+score2audio watch "./job-01"
 ```
 
-## 目前限制
+## 測試
 
-- 目前流程含人工確認與規則式驗收，不是已完成的全自動 AI 校譜。PianoMode 交叉比對為可選工作流程，尚非所有 PDF 都能自動雙引擎比對。
-- PDF 音頭總數相同不代表音高、起拍、時值與連音相同；需要獨立來源證據。無獨立播放標準的結果僅是試聽。
-- A2 比對指標不是逐音正確率、也不是對真人演奏的一致度百分比；資料不同編曲或對齊不足時不可作全曲排名。
-- Windows 完整整合、任意版型、多樂器、真人表情驗證仍待改善。
+```bash
+python3 -m unittest discover -s tests -v
+# 若已安裝 pytest：
+pytest -v -m "not real_engines"
+```
 
 ## 資料隔離
 
-專案僅保留程式、文件、自製測試素材。不要將購買或上傳的譜、原始音訊、衍生 MusicXML、MIDI、試聽 MP3 或包含裁圖的 HTML 加入 git；輸入及工作目錄使用 repo 外部路徑。不要提交 API 金鑰或下載的第三方工具。範例樂譜僅供測試；原始碼授權尚未選定。
+專案僅保留程式、文件、Skill 範本與自製測試素材（`tests/fixtures/`）。請勿將購買或私人樂譜 PDF、衍生 MusicXML、MIDI、音檔或含裁圖的 HTML 加入 git；所有工作目錄請放在 repo 外部路徑。

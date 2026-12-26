@@ -1,0 +1,347 @@
+{
+  "$defs": {
+    "HumanQuestion": {
+      "additionalProperties": false,
+      "properties": {
+        "issue_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Issue Id"
+        },
+        "measure": {
+          "maximum": 5000,
+          "minimum": 1,
+          "title": "Measure",
+          "type": "integer"
+        },
+        "question": {
+          "maxLength": 1000,
+          "minLength": 3,
+          "title": "Question",
+          "type": "string"
+        },
+        "options": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 10,
+          "title": "Options",
+          "type": "array"
+        }
+      },
+      "required": [
+        "measure",
+        "question"
+      ],
+      "title": "HumanQuestion",
+      "type": "object"
+    },
+    "PatchAuthor": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "default": "ai",
+          "enum": [
+            "ai",
+            "human",
+            "hybrid"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "pass_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pass Name"
+        }
+      },
+      "title": "PatchAuthor",
+      "type": "object"
+    },
+    "PatchBindings": {
+      "additionalProperties": false,
+      "properties": {
+        "pdf_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pdf Sha256"
+        },
+        "base_musicxml_sha256": {
+          "title": "Base Musicxml Sha256",
+          "type": "string"
+        },
+        "audit_report_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audit Report Sha256"
+        },
+        "reference_sha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reference Sha256"
+        }
+      },
+      "required": [
+        "base_musicxml_sha256"
+      ],
+      "title": "PatchBindings",
+      "type": "object"
+    },
+    "PatchOperation": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "issue_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Issue Id"
+        },
+        "op": {
+          "enum": [
+            "set_tempo",
+            "set_note_pitch",
+            "set_note_duration",
+            "add_note_or_rest",
+            "remove_note_or_rest",
+            "set_tuplet_group",
+            "set_key_signature",
+            "set_time_signature",
+            "set_clef",
+            "set_octave_shift",
+            "set_dynamic",
+            "set_pedal",
+            "set_articulation",
+            "set_repeat_or_ending"
+          ],
+          "title": "Op",
+          "type": "string"
+        },
+        "target": {
+          "$ref": "#/$defs/PatchTarget"
+        },
+        "before": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Before"
+        },
+        "after": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "After"
+        },
+        "confidence": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidence",
+          "type": "number"
+        },
+        "evidence": {
+          "maxLength": 1000,
+          "minLength": 3,
+          "title": "Evidence",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "op",
+        "target",
+        "confidence",
+        "evidence"
+      ],
+      "title": "PatchOperation",
+      "type": "object"
+    },
+    "PatchTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "measure": {
+          "description": "1-based measure ordinal",
+          "maximum": 5000,
+          "minimum": 1,
+          "title": "Measure",
+          "type": "integer"
+        },
+        "staff": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "1",
+          "title": "Staff"
+        },
+        "voice": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "1",
+          "title": "Voice"
+        },
+        "onset_quarter": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Exact rational quarter-note offset from measure start, e.g. '0', '1/2', '3/2'",
+          "title": "Onset Quarter"
+        },
+        "note_index": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "0-based index among notes sharing the same measure/staff/voice/onset_quarter",
+          "title": "Note Index"
+        }
+      },
+      "required": [
+        "measure"
+      ],
+      "title": "PatchTarget",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "score2audio-patch-v1",
+      "default": "score2audio-patch-v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "job_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Job Id"
+    },
+    "author": {
+      "$ref": "#/$defs/PatchAuthor"
+    },
+    "bindings": {
+      "$ref": "#/$defs/PatchBindings"
+    },
+    "operations": {
+      "items": {
+        "$ref": "#/$defs/PatchOperation"
+      },
+      "maxItems": 128,
+      "title": "Operations",
+      "type": "array"
+    },
+    "questions_for_human": {
+      "items": {
+        "$ref": "#/$defs/HumanQuestion"
+      },
+      "maxItems": 64,
+      "title": "Questions For Human",
+      "type": "array"
+    }
+  },
+  "required": [
+    "bindings"
+  ],
+  "title": "ScorePatchV1",
+  "type": "object"
+}

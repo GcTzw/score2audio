@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "score2audio"
+version = "2.0.0a1"
+description = "Local-first cross-platform sheet music PDF to MusicXML & verified audio pipeline with deterministic guardrails and reusable AI Agent Skills."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "click>=8.1",
+    "pydantic>=2.6",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+pdf-vision = [
+    "pdfplumber>=0.11",
+    "pypdfium2>=4.30",
+]
+audio-review = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+]
+alt-omr-homr = [
+    "homr>=0.3",
+]
+alt-omr-oemer = [
+    "oemer>=0.1.7",
+]
+mcp = [
+    "mcp>=1.2",
+]
+all = [
+    "score2audio[pdf-vision,audio-review,mcp]",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+score2audio = "score2audio.cli:main"
+score2audio-mcp = "score2audio.mcp_server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/score2audio"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "real_engines: tests requiring real MuseScore 4 / FFmpeg / Audiveris binaries",
+]
