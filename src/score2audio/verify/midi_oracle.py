@@ -14,10 +14,18 @@ MAX_MIDI_BYTES = 16_000_000
 
 
 def read_midi(path: Path) -> dict:
-    b = Path(path).read_bytes()
-    if len(b) > MAX_MIDI_BYTES or b[:4] != b"MThd" or len(b) < 14:
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError("找不到 MIDI 檔案。")
+    size = p.stat().st_size
+    if size < 14 or size > MAX_MIDI_BYTES:
+        raise ValueError("MIDI 格式或大小不符。")
+    b = p.read_bytes()
+    if b[:4] != b"MThd" or len(b) < 14:
         raise ValueError("MIDI 格式或大小不符。")
     n = int.from_bytes(b[4:8], "big")
+    if n < 6 or 8 + n > len(b):
+        raise ValueError("MIDI 檔頭長度異常。")
     fmt, nt, res = struct.unpack(">HHH", b[8:14])
     if fmt not in (0, 1) or not 0 < nt <= 128 or not 0 < res < 32768:
         raise ValueError("只支援四分音符 tick 計時的 MIDI 0/1。")
@@ -30,7 +38,7 @@ def read_midi(path: Path) -> dict:
     len_off: list[int] = []
 
     for _ in range(nt):
-        if b[off : off + 4] != b"MTrk":
+        if off + 8 > len(b) or b[off : off + 4] != b"MTrk":
             raise ValueError("MIDI 缺少軌道。")
         trk_len = int.from_bytes(b[off + 4 : off + 8], "big")
         t = b[off + 8 : off + 8 + trk_len]
@@ -44,6 +52,8 @@ def read_midi(path: Path) -> dict:
         def read_var(pos: int) -> tuple[int, int]:
             value = 0
             for _ in range(4):
+                if pos >= len(t):
+                    raise ValueError("MIDI 可變長度欄位截斷。")
                 q = t[pos]
                 pos += 1
                 value = (value << 7) + (q & 127)
@@ -54,6 +64,8 @@ def read_midi(path: Path) -> dict:
         while i < len(t):
             dt, i = read_var(i)
             tick += dt
+            if i >= len(t):
+                raise ValueError("MIDI 事件截斷。")
             current = t[i]
             if current >= 128:
                 status = current
@@ -61,34 +73,41 @@ def read_midi(path: Path) -> dict:
             if status is None:
                 raise ValueError("MIDI 狀態不完整。")
             if status == 255:
+                if i >= len(t):
+                    raise ValueError("MIDI meta 事件截斷。")
                 k = t[i]
                 i += 1
-                size, i = read_var(i)
-                if k == 81 and size == 3:
-                    v = int.from_bytes(t[i : i + size], "big")
+                size_meta, i = read_var(i)
+                if i + size_meta > len(t):
+                    raise ValueError("MIDI meta 事件資料截斷。")
+                if k == 81 and size_meta == 3:
+                    v = int.from_bytes(t[i : i + size_meta], "big")
                     if not v:
                         raise ValueError("MIDI 速度不能是零。")
                     tempos.append((tick, 60_000_000 / v))
-                i += size
+                i += size_meta
                 status = None
             elif status in (240, 247):
-                size, i = read_var(i)
-                i += size
+                size_syx, i = read_var(i)
+                if i + size_syx > len(t):
+                    raise ValueError("MIDI sysex 事件資料截斷。")
+                i += size_syx
                 status = None
             elif status >= 240:
                 raise ValueError("MIDI 含未支援的事件。")
             else:
                 kind = status & 240
                 channel = status & 15
+                need = 1 if kind in (192, 208) else 2
+                if i + need > len(t):
+                    raise ValueError("MIDI 通道事件資料截斷。")
                 if kind == 144 and t[i + 1] > 0:
                     notes.append((tick, t[i], t[i + 1], channel))
                 if kind == 128 or (kind == 144 and t[i + 1] == 0):
                     releases.append((tick, t[i], channel))
                 if kind == 176 and t[i] == 64:
                     pedals.append((tick, t[i + 1], channel))
-                i += 1 if kind in (192, 208) else 2
-            if i > len(t):
-                raise ValueError("MIDI 事件截斷。")
+                i += need
         len_off.append(tick)
 
     if not notes:
@@ -248,7 +267,7 @@ def source_expression_issues(score_path: Path, expected: dict | None) -> list[di
     """Optional source assertion for a score expected to have no unwritten dynamic overrides."""
     if not expected or not expected.get("forbidUnprintedDynamics"):
         return []
-    root = ET.parse(score_path).getroot()
+    root, _, _ = read_score_file(score_path)
     for e in root.iter():
         e.tag = e.tag.rsplit("}", 1)[-1]
     failures: list[dict] = []

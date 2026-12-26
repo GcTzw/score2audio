@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import subprocess
 
+from score2audio.adapters.base import build_popen_args
 from score2audio.errors import ExitCode, Score2AudioError
 from score2audio.workspace import sha256_file
 
@@ -36,24 +37,26 @@ def decode_audio(path: Path, ffmpeg: str = "ffmpeg"):
     resolved = Path(path).resolve(strict=True)
     if not resolved.is_file():
         raise ValueError("需要本機音訊檔，不接受網址。")
+    cmd = [
+        str(ffmpeg),
+        "-nostdin",
+        "-v",
+        "error",
+        "-xerror",
+        "-i",
+        str(resolved),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(SR),
+        "-f",
+        "f32le",
+        "-",
+    ]
     proc = subprocess.run(
-        [
-            str(ffmpeg),
-            "-nostdin",
-            "-v",
-            "error",
-            "-xerror",
-            "-i",
-            str(resolved),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            str(SR),
-            "-f",
-            "f32le",
-            "-",
-        ],
+        build_popen_args(cmd),
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=180,
     )

@@ -5,6 +5,7 @@ import copy
 from fractions import Fraction
 import json
 from pathlib import Path
+import re
 from xml.etree import ElementTree as ET
 
 from pydantic import ValidationError
@@ -19,7 +20,7 @@ from score2audio.models import (
     PatchTarget,
     ScorePatchV1,
 )
-from score2audio.workspace import sha256_bytes, sha256_file
+from score2audio.workspace import read_json_limited, sha256_bytes, sha256_file
 from score2audio.xml_score import (
     NoteEvent,
     extract_measure_events,
@@ -38,6 +39,11 @@ VALID_DYNAMICS = frozenset(
     {"ppp", "pp", "p", "mp", "mf", "f", "ff", "fff", "fp", "sf", "sfz", "fz", "rfz"}
 )
 VALID_ARTICULATIONS = frozenset({"staccato", "accent", "tenuto", "strong-accent", "staccatissimo"})
+VALID_BEAT_UNITS = frozenset({"whole", "half", "quarter", "eighth", "16th", "32nd", "64th"})
+VALID_MUSICXML_NOTE_TYPES = frozenset(
+    {"maxima", "long", "breve", "whole", "half", "quarter", "eighth", "16th", "32nd", "64th", "128th", "256th"}
+)
+_ENDING_NUM_RE = re.compile(r"^[1-9][0-9]*(?:,\s*[1-9][0-9]*)*$")
 VALID_NOTE_TYPES = {
     Fraction(4, 1): "whole",
     Fraction(2, 1): "half",
@@ -145,7 +151,7 @@ def _convert_legacy_tempo_patch(
     """Strictly validate and convert a legacy v0.3 score2audio-tempo-patch-v1 into ScorePatchV1."""
     if pdf_path is None or reference_path is None:
         raise Score2AudioError(ExitCode.INPUT_ERROR, "舊版速度修正單需要提供 --pdf 與 --reference。")
-    ref = json.loads(reference_path.read_text(encoding="utf-8-sig"))
+    ref = read_json_limited(reference_path, max_bytes=1_024_000)
     score_hash = sha256_bytes(score_bytes)
     pdf_hash = sha256_file(pdf_path)
     ref_hash = sha256_file(reference_path)
@@ -281,10 +287,13 @@ def _apply_single_op(
             for idx_el, child in enumerate(bar):
                 if split_ns(child.tag)[1] in ("print", "attributes"):
                     where = idx_el + 1
+        beat_unit = str(after.get("beat_unit", "quarter")).strip()
+        if beat_unit not in VALID_BEAT_UNITS:
+            raise ValueError(f"不支援的拍值單位 beat_unit：{beat_unit}")
         direction = ET.Element(ns + "direction", {"placement": "above"})
         dt = ET.SubElement(direction, ns + "direction-type")
         metro = ET.SubElement(dt, ns + "metronome")
-        ET.SubElement(metro, ns + "beat-unit").text = str(after.get("beat_unit", "quarter"))
+        ET.SubElement(metro, ns + "beat-unit").text = beat_unit
         ET.SubElement(metro, ns + "per-minute").text = str(bpm)
         ET.SubElement(direction, ns + "sound", {"tempo": str(bpm)})
         bar.insert(where, direction)
@@ -340,10 +349,13 @@ def _apply_single_op(
             dur_el = ET.SubElement(ev.element, ns + "duration")
         dur_el.text = str(raw_dur.numerator)
         if "type" in after:
+            note_type_str = str(after["type"]).strip()
+            if note_type_str not in VALID_MUSICXML_NOTE_TYPES:
+                raise ValueError(f"不支援的音符時值類型：{note_type_str}")
             t_el = ev.element.find(ns + "type")
             if t_el is None:
                 t_el = ET.SubElement(ev.element, ns + "type")
-            t_el.text = str(after["type"])
+            t_el.text = note_type_str
         elif new_q in VALID_NOTE_TYPES:
             t_el = ev.element.find(ns + "type")
             if t_el is not None:
@@ -368,7 +380,11 @@ def _apply_single_op(
             if step not in VALID_STEPS:
                 raise ValueError(f"無效的音名：{step}")
             octave = int(after["octave"])
+            if not 0 <= octave <= 9:
+                raise ValueError(f"無效的八度 octave：{octave}")
             alter = int(after.get("alter", 0))
+            if alter not in (-2, -1, 0, 1, 2):
+                raise ValueError(f"無效的升降記號 alter：{alter}")
             p = ET.SubElement(note, ns + "pitch")
             ET.SubElement(p, ns + "step").text = step
             if alter != 0:
@@ -378,7 +394,10 @@ def _apply_single_op(
         ET.SubElement(note, ns + "voice").text = str(op.target.voice or "1")
         note_type = after.get("type") or VALID_NOTE_TYPES.get(dur_q)
         if note_type:
-            ET.SubElement(note, ns + "type").text = str(note_type)
+            note_type_str = str(note_type).strip()
+            if note_type_str not in VALID_MUSICXML_NOTE_TYPES:
+                raise ValueError(f"不支援的音符時值類型：{note_type_str}")
+            ET.SubElement(note, ns + "type").text = note_type_str
         ET.SubElement(note, ns + "staff").text = str(op.target.staff or "1")
         bar.append(note)
         touched_rhythm.add(m_ord)
@@ -488,7 +507,10 @@ def _apply_single_op(
         dt = ET.SubElement(direction, ns + "direction-type")
         attrs = {"type": shift_type, "size": str(size)}
         if "number" in after:
-            attrs["number"] = str(after["number"])
+            num_val = int(after["number"])
+            if not 1 <= num_val <= 8:
+                raise ValueError("octave-shift number 須介於 1 與 8。")
+            attrs["number"] = str(num_val)
         ET.SubElement(dt, ns + "octave-shift", attrs)
         ET.SubElement(direction, ns + "staff").text = str(op.target.staff or "1")
         if shift_type == "stop":
@@ -553,7 +575,10 @@ def _apply_single_op(
             e_type = str(after.get("ending_type", "start"))
             if e_type not in ("start", "stop", "discontinue"):
                 raise ValueError("ending_type 須為 start / stop / discontinue。")
-            ET.SubElement(barline, ns + "ending", {"number": str(after["ending_number"]), "type": e_type})
+            e_num = str(after["ending_number"]).strip()
+            if not _ENDING_NUM_RE.fullmatch(e_num):
+                raise ValueError(f"無效的反覆房號 ending_number：{e_num}")
+            ET.SubElement(barline, ns + "ending", {"number": e_num, "type": e_type})
         if loc == "left":
             bar.insert(0, barline)
         else:
@@ -575,8 +600,18 @@ def apply_patch_bytes(
     enforce_duration_conservation: bool = True,
 ) -> tuple[bytes | None, PatchApplyReport]:
     """Validate and atomically apply a declarative patch to MusicXML bytes."""
-    patch_sha = sha256_bytes(json.dumps(raw_patch, sort_keys=True, ensure_ascii=False).encode("utf-8"))
     base_sha = sha256_bytes(score_bytes)
+    try:
+        patch_sha = sha256_bytes(
+            json.dumps(raw_patch, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        )
+    except (TypeError, ValueError) as exc:
+        return None, PatchApplyReport(
+            status="rejected",
+            patch_sha256="invalid",
+            base_musicxml_sha256=base_sha,
+            errors=[f"補丁包含無效 JSON 數值：{exc}"],
+        )
 
     try:
         patch, is_legacy = parse_patch_document(

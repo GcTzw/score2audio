@@ -148,18 +148,18 @@ def audit_job(
 ) -> tuple[AuditReport, Path]:
     """Stage 2: Run deterministic quality, rhythm, vector-reference, and dual-engine audits."""
     manifest = ws.load_manifest()
-    score_path = ws.resolve_rel(manifest.active_musicxml)
+    score_path = ws.resolve_internal(manifest.active_musicxml)
     if score_path is None or not score_path.is_file():
         raise Score2AudioError(ExitCode.INPUT_ERROR, "工作目錄沒有有效的 active MusicXML。")
 
     root, ns, measure_count = read_score_file(score_path)
-    pdf_path = ws.resolve_rel(manifest.pdf_path)
-    ref_path = ws.resolve_rel(manifest.reference_path)
+    pdf_path = ws.resolve_rel(manifest.pdf_path, allow_external=True)
+    ref_path = ws.resolve_rel(manifest.reference_path, allow_external=True)
 
     q_res = inspect_quality(root, ns, reference_path=ref_path, source_pdf=pdf_path)
     issues = list(q_res.issues)
 
-    alt_path = Path(compare_score) if compare_score else ws.resolve_rel(manifest.alt_musicxml)
+    alt_path = Path(compare_score) if compare_score else ws.resolve_internal(manifest.alt_musicxml)
     alt_compared = False
     if alt_path is not None and alt_path.is_file():
         alt_root, alt_ns, _ = read_score_file(alt_path)
@@ -204,11 +204,11 @@ def pack_job(
         audit_report, audit_path = audit_job(ws)
         manifest = ws.load_manifest()
     else:
-        audit_path = ws.resolve_rel(manifest.latest_audit_report)
+        audit_path = ws.resolve_internal(manifest.latest_audit_report)
         assert audit_path is not None
         audit_report = AuditReport.model_validate(read_json_limited(audit_path))
 
-    score_path = ws.resolve_rel(manifest.active_musicxml)
+    score_path = ws.resolve_internal(manifest.active_musicxml)
     assert score_path is not None
     bundle_dir = ws.bundles_dir / f"bundle-v{manifest.version:03d}"
     if bundle_dir.exists():
@@ -220,8 +220,8 @@ def pack_job(
         audit_report=audit_report,
         audit_report_sha256=sha256_file(audit_path),
         out_dir=bundle_dir,
-        pdf_path=ws.resolve_rel(manifest.pdf_path),
-        alt_score_path=ws.resolve_rel(manifest.alt_musicxml),
+        pdf_path=ws.resolve_rel(manifest.pdf_path, allow_external=True),
+        alt_score_path=ws.resolve_internal(manifest.alt_musicxml),
         musescore_exe=musescore_exe,
         extra_suspect_measures=extra_suspect_measures,
         create_zip=create_zip,
@@ -242,7 +242,7 @@ def apply_patch_to_job(
 ) -> tuple[PatchApplyReport, Path]:
     """Stage 4: Validate and atomically apply a declarative patch to produce a new score version."""
     manifest = ws.load_manifest()
-    score_path = ws.resolve_rel(manifest.active_musicxml)
+    score_path = ws.resolve_internal(manifest.active_musicxml)
     if score_path is None or not score_path.is_file():
         raise Score2AudioError(ExitCode.INPUT_ERROR, "工作目錄沒有 active MusicXML。")
 
@@ -250,8 +250,8 @@ def apply_patch_to_job(
     new_bytes, apply_report = apply_patch_bytes(
         score_path.read_bytes(),
         raw_patch,
-        pdf_path=ws.resolve_rel(manifest.pdf_path),
-        reference_path=ws.resolve_rel(manifest.reference_path),
+        pdf_path=ws.resolve_rel(manifest.pdf_path, allow_external=True),
+        reference_path=ws.resolve_rel(manifest.reference_path, allow_external=True),
         audit_report_sha256=manifest.latest_audit_sha256,
         min_confidence=min_confidence,
         require_human=require_human,
@@ -283,7 +283,7 @@ def apply_patch_to_job(
 def semantics_job(ws: JobWorkspace) -> tuple[SemanticsSummary, Path]:
     """Stage 5 helper: Produce structured performance semantics summary for AI Pass 2."""
     manifest = ws.load_manifest()
-    score_path = ws.resolve_rel(manifest.active_musicxml)
+    score_path = ws.resolve_internal(manifest.active_musicxml)
     if score_path is None or not score_path.is_file():
         raise Score2AudioError(ExitCode.INPUT_ERROR, "工作目錄沒有 active MusicXML。")
     root, ns, _ = read_score_file(score_path)
@@ -314,7 +314,7 @@ def render_and_verify_job(
 
     audit_report, _ = audit_job(ws)
     manifest = ws.load_manifest()
-    score_path = ws.resolve_rel(manifest.active_musicxml)
+    score_path = ws.resolve_internal(manifest.active_musicxml)
     assert score_path is not None
     score_sha = sha256_file(score_path)
     run_dir = ws.new_run_dir("render")
@@ -516,13 +516,13 @@ def panel_job(
     if not manifest.latest_bundle:
         bundle, bundle_path, _ = pack_job(ws, musescore_exe=musescore_exe)
     else:
-        bundle_path = ws.resolve_rel(manifest.latest_bundle)
+        bundle_path = ws.resolve_internal(manifest.latest_bundle)
         assert bundle_path is not None
         bundle = IssueBundleV1.model_validate(read_json_limited(bundle_path))
 
     proposed: ScorePatchV1 | None = None
     if patch_path is not None and patch_path.is_file():
-        proposed = ScorePatchV1.model_validate(read_json_limited(patch_path))
+        proposed = ScorePatchV1.model_validate(read_json_limited(patch_path, max_bytes=2_000_000))
 
     dest = out_html or (ws.root / "review-panel.html")
     return build_offline_panel(
@@ -584,7 +584,12 @@ def watch_job(
                     if sig in seen_patches:
                         continue
                     seen_patches.add(sig)
-                    rep, _ = apply_patch_to_job(ws, cand, min_confidence=min_confidence)
+                    try:
+                        rep, _ = apply_patch_to_job(ws, cand, min_confidence=min_confidence)
+                    except Score2AudioError as exc:
+                        last_result = {"status": "rejected", "errors": [exc.message]}
+                        write_json_atomic(ws.root / "latest.json", last_result)
+                        continue
                     if rep.status == "applied":
                         vrep, _ = render_and_verify_job(
                             ws,

@@ -245,7 +245,7 @@ def run_selftest(
             if not with_both_crops:
                 return "failed", f"未成功產生原譜與 MuseScore 雙邊裁圖（source={n_src}, rendered={n_ren}）。"
             html_out = panel_job(ws, musescore_exe=ms_path)
-            if not html_out.is_file() or "data:image/png;base64," not in html_out.read_text(encoding="utf-8"):
+            if not html_out.is_file() or "data:image/png;base64,iVBOR" not in html_out.read_text(encoding="utf-8"):
                 return "failed", "離線 HTML 面板未嵌入 PNG 裁圖。"
             return "passed", f"雙邊裁圖（{len(with_both_crops)} 項）、ai-review-pack.zip 與離線 HTML 皆成功產生。"
 

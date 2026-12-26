@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
-from pathlib import Path
+import math
+from pathlib import Path, PurePosixPath
 import re
 from xml.etree import ElementTree as ET
 import zipfile
@@ -13,8 +14,21 @@ from score2audio.errors import ExitCode, Score2AudioError
 MAX_PDF_BYTES = 100 * 1024 * 1024
 MAX_XML_BYTES = 32 * 1024 * 1024
 MAX_CONTAINER_BYTES = 64 * 1024
+MAX_MXL_ENTRIES = 256
+MAX_MXL_COMPRESSION_RATIO = 100
 
-_FORBIDDEN_ENTITY_RE = re.compile(rb"<!\s*ENTITY\b", re.IGNORECASE)
+_FORBIDDEN_DTD_CONSTRUCT_RE = re.compile(
+    rb"<!\s*(ENTITY|ELEMENT|ATTLIST|NOTATION)\b",
+    re.IGNORECASE,
+)
+_DOCTYPE_INTERNAL_SUBSET_RE = re.compile(
+    rb"<!\s*DOCTYPE\b[^>]*\[",
+    re.IGNORECASE | re.DOTALL,
+)
+_SAFE_DOCTYPE_RE = re.compile(
+    rb"<!\s*DOCTYPE\b[^>\[]*>",
+    re.IGNORECASE | re.DOTALL,
+)
 _STEP_TO_SEMITONE = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 
 
@@ -30,17 +44,73 @@ def validate_pdf_input(path: Path) -> None:
         raise Score2AudioError(ExitCode.INPUT_ERROR, "輸入並非標準 PDF。")
 
 
-def _parse_xml_bytes_safe(data: bytes) -> ET.Element:
-    if len(data) == 0 or len(data) > MAX_XML_BYTES:
-        raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "MusicXML 為空或超過 32 MiB 上限。")
-    if _FORBIDDEN_ENTITY_RE.search(data[:65536]):
-        raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "拒絕含外部或自訂 XML ENTITY 宣告的檔案。")
-    # Strip DOCTYPE declaration safely (MusicXML files often declare standard Recordare DTD)
-    cleaned = re.sub(rb"<!DOCTYPE[^>]*>", b"", data, count=1, flags=re.IGNORECASE | re.DOTALL)
+def parse_xml_bytes_safe(data: bytes, *, max_bytes: int = MAX_XML_BYTES) -> ET.Element:
+    """Parse XML bytes safely by rejecting DTD/ENTITY/internal subsets across the entire payload."""
+    if len(data) == 0 or len(data) > max_bytes:
+        raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "XML 為空或超過大小上限。")
+    if b"\x00" in data:
+        raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "拒絕含空位元組（NUL）的 XML 檔案。")
+    if _FORBIDDEN_DTD_CONSTRUCT_RE.search(data) or _DOCTYPE_INTERNAL_SUBSET_RE.search(data):
+        raise Score2AudioError(
+            ExitCode.AUDIT_OR_OMR_BLOCKED,
+            "拒絕含 XML ENTITY、自訂 DTD 或內部子集宣告的檔案。",
+        )
+    # Strip standard external-reference-only DOCTYPE declarations (e.g. Recordare MusicXML DTD)
+    cleaned = _SAFE_DOCTYPE_RE.sub(b"", data)
     try:
-        return ET.fromstring(cleaned)
+        return ET.fromstring(cleaned)  # nosec B314 - DTD/ENTITY/internal subsets rejected above
     except ET.ParseError as exc:
-        raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, f"無法解析 MusicXML：{exc}") from exc
+        raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, f"無法解析 XML：{exc}") from exc
+
+
+_parse_xml_bytes_safe = parse_xml_bytes_safe
+
+
+def parse_xml_file_safe(path: Path, *, max_bytes: int = MAX_XML_BYTES) -> ET.Element:
+    """Read and parse an XML file safely with size limit and DTD/ENTITY blocking."""
+    p = Path(path)
+    if not p.is_file():
+        raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, f"找不到 XML 檔案：{p}")
+    size = p.stat().st_size
+    if size == 0 or size > max_bytes:
+        raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, f"XML 檔案為空或超過大小上限：{p}")
+    return parse_xml_bytes_safe(p.read_bytes(), max_bytes=max_bytes)
+
+
+def _validate_zip_entry_path(entry_path: str) -> str:
+    if not entry_path or "\x00" in entry_path or "\\" in entry_path or entry_path.startswith("/"):
+        raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, f"MXL 內含不安全的曲譜路徑：{entry_path!r}")
+    parts = PurePosixPath(entry_path).parts
+    if not parts or any(part in ("..", "") for part in parts):
+        raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, f"MXL 內含路徑穿越：{entry_path!r}")
+    return entry_path
+
+
+def _read_zip_member_limited(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    max_bytes: int,
+) -> bytes:
+    """Stream-read a zip entry up to `max_bytes`, defending against spoofed headers and zip bombs."""
+    if info.file_size > max_bytes:
+        raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "MXL 內部檔案超過解壓大小上限。")
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "MXL 實際解壓大小超過上限（疑似壓縮炸彈）。")
+            chunks.append(chunk)
+    out = b"".join(chunks)
+    if info.compress_size > 0 and len(out) > 1_000_000:
+        if (len(out) / info.compress_size) > MAX_MXL_COMPRESSION_RATIO:
+            raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "MXL 壓縮比異常過高（疑似壓縮炸彈）。")
+    return out
 
 
 def split_ns(tag: str) -> tuple[str, str]:
@@ -59,13 +129,14 @@ def read_score_bytes(data: bytes, *, is_mxl: bool = False) -> tuple[ET.Element, 
             raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "MXL 大小不合法。")
         try:
             with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+                if len(zf.infolist()) > MAX_MXL_ENTRIES:
+                    raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "MXL 內含過多檔案項目。")
                 try:
                     c_info = zf.getinfo("META-INF/container.xml")
                 except KeyError as exc:
                     raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "MXL 缺少曲譜索引。") from exc
-                if c_info.file_size > MAX_CONTAINER_BYTES:
-                    raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "MXL 曲譜索引異常過大。")
-                c_root = _parse_xml_bytes_safe(zf.read(c_info))
+                c_bytes = _read_zip_member_limited(zf, c_info, max_bytes=MAX_CONTAINER_BYTES)
+                c_root = parse_xml_bytes_safe(c_bytes, max_bytes=MAX_CONTAINER_BYTES)
                 roots: list[str] = []
                 for elem in c_root.iter():
                     _, local = split_ns(elem.tag)
@@ -79,19 +150,18 @@ def read_score_bytes(data: bytes, *, is_mxl: bool = False) -> tuple[ET.Element, 
                         roots.append(fp)
                 if len(roots) != 1:
                     raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "MXL 必須包含唯一一份 MusicXML 樂譜。")
+                safe_root_path = _validate_zip_entry_path(roots[0])
                 try:
-                    score_info = zf.getinfo(roots[0])
+                    score_info = zf.getinfo(safe_root_path)
                 except KeyError as exc:
                     raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "找不到 MXL 內的樂譜。") from exc
-                if score_info.file_size > MAX_XML_BYTES:
-                    raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "解壓後 MusicXML 超過 32 MiB 上限。")
-                xml_bytes = zf.read(score_info)
+                xml_bytes = _read_zip_member_limited(zf, score_info, max_bytes=MAX_XML_BYTES)
         except zipfile.BadZipFile as exc:
             raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, f"MXL 壓縮檔損毀：{exc}") from exc
     else:
         xml_bytes = data
 
-    root = _parse_xml_bytes_safe(xml_bytes)
+    root = parse_xml_bytes_safe(xml_bytes)
     ns, local = split_ns(root.tag)
     if local != "score-partwise":
         raise Score2AudioError(ExitCode.AUDIT_OR_OMR_BLOCKED, "只支援 score-partwise MusicXML。")
@@ -175,11 +245,42 @@ def apply_fallback_tempo(root: ET.Element, ns: str, fallback_bpm: int) -> bool:
     return True
 
 
-def parse_fraction(text: str | int | float) -> Fraction:
+def _safe_int_duration(text: str | None) -> int:
+    if not text:
+        return 0
     try:
-        return Fraction(str(text).strip())
+        val = float(text.strip())
+    except ValueError:
+        return 0
+    if not math.isfinite(val) or val < 0 or val > 10_000_000:
+        return 0
+    return int(val)
+
+
+def _safe_positive_divisions(text: str | None) -> int | None:
+    if not text:
+        return None
+    try:
+        val = float(text.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(val):
+        return None
+    d_val = int(val)
+    return d_val if 0 < d_val <= 1_000_000 else None
+
+
+def parse_fraction(text: str | int | float) -> Fraction:
+    raw = str(text).strip()
+    if not raw or len(raw) > 32:
+        raise Score2AudioError(ExitCode.INPUT_ERROR, f"無效的分數值：{text}")
+    try:
+        frac = Fraction(raw)
     except (ValueError, ZeroDivisionError) as exc:
         raise Score2AudioError(ExitCode.INPUT_ERROR, f"無效的分數值：{text}") from exc
+    if abs(frac.denominator) > 16384 or abs(frac.numerator) > 10_000_000:
+        raise Score2AudioError(ExitCode.INPUT_ERROR, f"分數值超出合理範圍：{text}")
+    return frac
 
 
 @dataclass(frozen=True)
@@ -228,14 +329,9 @@ def iter_measure_states(root: ET.Element, ns: str) -> list[MeasureState]:
         if idx > 1 and any(p.attrib.get("new-page") == "yes" for p in m.findall(ns + "print")):
             page += 1
         for attr in m.findall(ns + "attributes"):
-            div_text = attr.findtext(ns + "divisions")
-            if div_text:
-                try:
-                    d_val = int(float(div_text))
-                    if d_val > 0:
-                        divisions = d_val
-                except ValueError:
-                    pass
+            d_val = _safe_positive_divisions(attr.findtext(ns + "divisions"))
+            if d_val is not None:
+                divisions = d_val
             key_el = attr.find(ns + "key")
             if key_el is not None:
                 f_text = key_el.findtext(ns + "fifths")
@@ -283,24 +379,19 @@ def extract_measure_events(
     for child in measure:
         _, local = split_ns(child.tag)
         if local == "attributes":
-            d_text = child.findtext(ns + "divisions")
-            if d_text:
-                try:
-                    d_val = int(float(d_text))
-                    if d_val > 0:
-                        div = d_val
-                except ValueError:
-                    pass
+            d_val = _safe_positive_divisions(child.findtext(ns + "divisions"))
+            if d_val is not None:
+                div = d_val
         elif local == "backup":
-            dur = int(float(child.findtext(ns + "duration", "0") or 0))
+            dur = _safe_int_duration(child.findtext(ns + "duration"))
             t -= Fraction(dur, div)
         elif local == "forward":
-            dur = int(float(child.findtext(ns + "duration", "0") or 0))
+            dur = _safe_int_duration(child.findtext(ns + "duration"))
             t += Fraction(dur, div)
         elif local == "note":
             is_chord = child.find(ns + "chord") is not None
             is_grace = child.find(ns + "grace") is not None
-            dur_val = int(float(child.findtext(ns + "duration", "0") or 0))
+            dur_val = _safe_int_duration(child.findtext(ns + "duration"))
             dur_q = Fraction(dur_val, div) if not is_grace else Fraction(0)
             onset = prev_t if is_chord else t
             staff = child.findtext(ns + "staff", "1") or "1"
@@ -315,7 +406,8 @@ def extract_measure_events(
                 alter_txt = pitch_el.findtext(ns + "alter")
                 if alter_txt:
                     try:
-                        alter = int(round(float(alter_txt)))
+                        alter_f = float(alter_txt)
+                        alter = int(round(alter_f)) if math.isfinite(alter_f) else 0
                     except ValueError:
                         alter = 0
                 oct_txt = pitch_el.findtext(ns + "octave")
@@ -360,18 +452,13 @@ def voice_durations_in_measure(
     for child in measure:
         _, local = split_ns(child.tag)
         if local == "attributes":
-            d_text = child.findtext(ns + "divisions")
-            if d_text:
-                try:
-                    d_val = int(float(d_text))
-                    if d_val > 0:
-                        div = d_val
-                except ValueError:
-                    pass
+            d_val = _safe_positive_divisions(child.findtext(ns + "divisions"))
+            if d_val is not None:
+                div = d_val
         elif local == "note":
             if child.find(ns + "chord") is not None or child.find(ns + "grace") is not None:
                 continue
             voice = child.findtext(ns + "voice", "1") or "1"
-            dur = int(float(child.findtext(ns + "duration", "0") or 0))
+            dur = _safe_int_duration(child.findtext(ns + "duration"))
             totals[voice] = totals.get(voice, Fraction(0)) + Fraction(dur, div)
     return totals

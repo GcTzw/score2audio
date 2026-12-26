@@ -9,7 +9,7 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from score2audio.models import Issue
-from score2audio.workspace import sha256_file
+from score2audio.workspace import _reject_json_constant, sha256_file
 from score2audio.xml_score import (
     get_measures,
     iter_measure_states,
@@ -313,7 +313,10 @@ def inspect_quality(
             raise ValueError("找不到對照檔。")
         if ref_file.stat().st_size > MAX_REFERENCE_BYTES:
             raise ValueError("超過 1 MiB。")
-        payload = json.loads(ref_file.read_text(encoding="utf-8-sig"))
+        payload = json.loads(
+            ref_file.read_text(encoding="utf-8-sig"),
+            parse_constant=_reject_json_constant,
+        )
         if not isinstance(payload, dict):
             raise ValueError("對照檔不是 JSON 物件。")
         schema = payload.get("schema")

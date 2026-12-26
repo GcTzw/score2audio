@@ -93,36 +93,74 @@ AllowedPatchOp = Literal[
 ]
 
 
+_SAFE_ID_PATTERN = r"^[A-Za-z0-9._-]+$"
+_MAX_PATCH_DICT_KEYS = 32
+_MAX_PATCH_DICT_DEPTH = 4
+_MAX_PATCH_DICT_BYTES = 8192
+
+
+def _check_nested_depth(obj: Any, *, depth: int = 0) -> None:
+    if depth > _MAX_PATCH_DICT_DEPTH:
+        raise ValueError(f"Patch payload exceeds max nesting depth ({_MAX_PATCH_DICT_DEPTH}).")
+    if isinstance(obj, dict):
+        if len(obj) > _MAX_PATCH_DICT_KEYS:
+            raise ValueError(f"Patch payload dict exceeds max keys ({_MAX_PATCH_DICT_KEYS}).")
+        for v in obj.values():
+            _check_nested_depth(v, depth=depth + 1)
+    elif isinstance(obj, list):
+        if len(obj) > _MAX_PATCH_DICT_KEYS:
+            raise ValueError(f"Patch payload list exceeds max items ({_MAX_PATCH_DICT_KEYS}).")
+        for item in obj:
+            _check_nested_depth(item, depth=depth + 1)
+
+
+def _validate_patch_payload_dict(v: dict[str, Any] | None) -> dict[str, Any] | None:
+    if v is None:
+        return None
+    import json
+
+    _check_nested_depth(v, depth=0)
+    try:
+        encoded = json.dumps(v, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Patch payload must be valid finite JSON: {exc}") from exc
+    if len(encoded) > _MAX_PATCH_DICT_BYTES:
+        raise ValueError(f"Patch payload exceeds max size ({_MAX_PATCH_DICT_BYTES} bytes).")
+    return v
+
+
 class PatchAuthor(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["ai", "human", "hybrid"] = "ai"
-    model: str | None = None
-    pass_name: str | None = None
+    model: str | None = Field(default=None, max_length=128)
+    pass_name: str | None = Field(default=None, max_length=128)
 
 
 class PatchBindings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    pdf_sha256: str | None = None
-    base_musicxml_sha256: str
-    audit_report_sha256: str | None = None
-    reference_sha256: str | None = None
+    pdf_sha256: str | None = Field(default=None, max_length=128)
+    base_musicxml_sha256: str = Field(..., min_length=1, max_length=128)
+    audit_report_sha256: str | None = Field(default=None, max_length=128)
+    reference_sha256: str | None = Field(default=None, max_length=128)
 
 
 class PatchTarget(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     measure: int = Field(..., ge=1, le=5000, description="1-based measure ordinal")
-    staff: str | None = Field(default="1")
-    voice: str | None = Field(default="1")
+    staff: str | None = Field(default="1", max_length=16)
+    voice: str | None = Field(default="1", max_length=16)
     onset_quarter: str | None = Field(
         default=None,
+        max_length=32,
         description="Exact rational quarter-note offset from measure start, e.g. '0', '1/2', '3/2'",
     )
     note_index: int | None = Field(
         default=None,
         ge=0,
+        le=512,
         description="0-based index among notes sharing the same measure/staff/voice/onset_quarter",
     )
 
@@ -130,8 +168,8 @@ class PatchTarget(BaseModel):
 class PatchOperation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    id: str = Field(..., min_length=1, max_length=64)
-    issue_id: str | None = None
+    id: str = Field(..., min_length=1, max_length=64, pattern=_SAFE_ID_PATTERN)
+    issue_id: str | None = Field(default=None, max_length=64, pattern=_SAFE_ID_PATTERN)
     op: AllowedPatchOp
     target: PatchTarget
     before: dict[str, Any] | None = None
@@ -139,11 +177,16 @@ class PatchOperation(BaseModel):
     confidence: float = Field(..., ge=0.0, le=1.0)
     evidence: str = Field(..., min_length=3, max_length=1000)
 
+    @field_validator("before", "after")
+    @classmethod
+    def validate_before_after_bounds(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:
+        return _validate_patch_payload_dict(v)
+
 
 class HumanQuestion(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    issue_id: str | None = None
+    issue_id: str | None = Field(default=None, max_length=64, pattern=_SAFE_ID_PATTERN)
     measure: int = Field(..., ge=1, le=5000)
     question: str = Field(..., min_length=3, max_length=1000)
     options: list[str] = Field(default_factory=list, max_length=10)
@@ -153,7 +196,7 @@ class ScorePatchV1(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: Literal["score2audio-patch-v1"] = "score2audio-patch-v1"
-    job_id: str | None = None
+    job_id: str | None = Field(default=None, max_length=128, pattern=_SAFE_ID_PATTERN)
     author: PatchAuthor = Field(default_factory=PatchAuthor)
     bindings: PatchBindings
     operations: list[PatchOperation] = Field(default_factory=list, max_length=128)

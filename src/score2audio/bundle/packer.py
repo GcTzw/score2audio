@@ -23,7 +23,7 @@ from score2audio.models import (
     ScorePatchV1,
 )
 from score2audio.workspace import utc_now_iso, write_json_atomic
-from score2audio.xml_score import iter_measure_states, read_score_file
+from score2audio.xml_score import iter_measure_states, parse_xml_file_safe, read_score_file
 
 CROP_DPI = 144
 SOURCE_ZOOM = 2.7
@@ -241,7 +241,7 @@ def _render_musescore_crops(
         geoms: dict[int, tuple[float, float]] = {}
         try:
             for p_idx, svg_path in svgs.items():
-                root = ET.parse(svg_path).getroot()
+                root = parse_xml_file_safe(svg_path)
                 _, _, w, h = map(float, (root.attrib.get("viewBox") or "0 0 0 0").split())
                 if w <= 0 or h <= 0:
                     return {}
@@ -251,7 +251,7 @@ def _render_musescore_crops(
             mpos_path = tmp / "engraved.mpos"
             if not mpos_path.is_file():
                 return {}
-            elements = ET.parse(mpos_path).findall("elements/element")
+            elements = parse_xml_file_safe(mpos_path).findall("elements/element")
             if len(elements) != measure_count:
                 return {}
 
