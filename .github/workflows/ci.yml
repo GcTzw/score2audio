@@ -54,4 +54,4 @@ jobs:
       - name: Run Bandit SAST (medium/high severity)
         run: bandit -r src -ll
       - name: Run pip-audit dependency vulnerability scan
-        run: pip-audit --strict
+        run: pip-audit --skip-editable

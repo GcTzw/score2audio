@@ -115,7 +115,7 @@
 - **位置**：`pyproject.toml`、`.github/workflows/ci.yml`、`SECURITY.md`
 - **修補措施**：
   1. `pyproject.toml` 將 `Pillow>=10.0` 提升至 `Pillow>=10.3.0`（排除 CVE-2023-44271、CVE-2023-50447、CVE-2024-28219）。
-  2. `.github/workflows/ci.yml` 加上最上層最小權限 `permissions: contents: read`，並新增獨立 `security` 工作定期執行 `bandit -r src -ll`（SAST）與 `pip-audit --strict`（SCA 依賴漏洞掃描）。
+  2. `.github/workflows/ci.yml` 加上最上層最小權限 `permissions: contents: read`，並新增獨立 `security` 工作定期執行 `bandit -r src -ll`（SAST）與 `pip-audit --skip-editable`（SCA 依賴漏洞掃描）。
   3. 新增 `SECURITY.md` 記錄威脅模型、內建防線、`SCORE2AUDIO_MCP_ROOT` 安全部署指引與漏洞回報管道。
 
 ---
