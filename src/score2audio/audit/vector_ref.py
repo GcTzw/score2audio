@@ -124,6 +124,15 @@ def _extract_generic_smufl(pdf) -> tuple[list[list[int]], list[dict]]:
                     xs[-1] = x
                 else:
                     xs.append(x)
+            if len(xs) > 2 and xs[1] - x0 < 65:
+                first = xs[1]
+                dots = [
+                    c["x0"]
+                    for c in page.chars
+                    if c["text"] == "\ue044" and yt - 5 < c["top"] < yb + 18
+                ]
+                if any(0 < x - first < 6 for x in dots) and not any(0 < first - x < 8 for x in dots):
+                    xs.pop(1)
             if len(xs) < 2:
                 raise ValueError(f"第 {p_num} 頁譜行缺少有效小節線。")
             systems.append((x0, x1, yt, yb, xs))

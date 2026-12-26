@@ -219,6 +219,16 @@ class TestPipelineSmokeAndHybridFlow(unittest.TestCase):
             # Stage 3: Pack minimal-disclosure bundle + zip (must NEVER include full source PDF)
             bundle, bundle_path, zip_path = pack_job(ws, create_zip=True)
             self.assertEqual(bundle.total_issues, audit_rep.quality_issue_count)
+            try:
+                import pdfplumber  # noqa: F401
+                import pypdfium2  # noqa: F401
+
+                self.assertTrue(
+                    all(item.source_crop_path for item in bundle.items),
+                    f"Expected source crops for Demo-Source.pdf: {bundle.items}",
+                )
+            except ImportError:
+                pass
             assert zip_path is not None and zip_path.is_file()
             with zipfile.ZipFile(zip_path, "r") as zf:
                 names = zf.namelist()
