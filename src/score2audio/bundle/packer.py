@@ -23,10 +23,26 @@ from score2audio.models import (
     ScorePatchV1,
 )
 from score2audio.workspace import utc_now_iso, write_json_atomic
-from score2audio.xml_score import iter_measure_states, parse_xml_file_safe, read_score_file
+from score2audio.xml_score import MAX_PDF_PAGES, iter_measure_states, parse_xml_file_safe, read_score_file
 
 CROP_DPI = 144
 SOURCE_ZOOM = 2.7
+MAX_IMAGE_PIXELS = 40_000_000
+
+
+def _open_image_safe(path: Path) -> Image.Image:
+    """Open an image while enforcing a strict pixel-count cap against decompression bombs."""
+    prev_limit = Image.MAX_IMAGE_PIXELS
+    effective = MAX_IMAGE_PIXELS if prev_limit is None else min(prev_limit, MAX_IMAGE_PIXELS)
+    Image.MAX_IMAGE_PIXELS = effective
+    try:
+        im = Image.open(path)
+    finally:
+        Image.MAX_IMAGE_PIXELS = prev_limit
+    if im.width * im.height > MAX_IMAGE_PIXELS:
+        im.close()
+        raise ValueError(f"影像像素數超過安全上限（{MAX_IMAGE_PIXELS} 像素）。")
+    return im
 
 
 @dataclass(frozen=True)
@@ -91,6 +107,8 @@ def _extract_source_boxes(pdf_path: Path) -> list[CropBox] | None:
     try:
         out: list[CropBox] = []
         with pdfplumber.open(pdf_path) as doc:
+            if len(doc.pages) > MAX_PDF_PAGES:
+                return None
             for page in doc.pages:
                 groups: dict[float, list[tuple[float, float]]] = {}
                 for l in page.lines:
@@ -176,6 +194,8 @@ def _render_source_crop(pdf_path: Path, box: CropBox, dest: Path) -> Path | None
         return None
     doc = pdfium.PdfDocument(str(pdf_path))
     try:
+        if len(doc) > MAX_PDF_PAGES or not 0 <= box.page < len(doc):
+            return None
         page = doc[box.page]
         try:
             w, h = page.get_size()
@@ -184,6 +204,8 @@ def _render_source_crop(pdf_path: Path, box: CropBox, dest: Path) -> Path | None
             top = max(0.0, box.y0 - 46.0)
             bottom = min(float(h), box.y1 + 31.0)
             im = page.render(scale=SOURCE_ZOOM, crop=(left, h - bottom, w - right, top)).to_pil()
+            if im.width * im.height > MAX_IMAGE_PIXELS:
+                return None
             local = (
                 (box.x0 - left) * SOURCE_ZOOM,
                 (box.y0 - top - 34.0) * SOURCE_ZOOM,
@@ -236,7 +258,7 @@ def _render_musescore_crops(
             return out
 
         pngs, svgs = _page_map(".png"), _page_map(".svg")
-        if not pngs or pngs.keys() != svgs.keys():
+        if not pngs or pngs.keys() != svgs.keys() or len(pngs) > MAX_PDF_PAGES:
             return {}
         geoms: dict[int, tuple[float, float]] = {}
         try:
@@ -245,7 +267,7 @@ def _render_musescore_crops(
                 _, _, w, h = map(float, (root.attrib.get("viewBox") or "0 0 0 0").split())
                 if w <= 0 or h <= 0:
                     return {}
-                with Image.open(pngs[p_idx]) as im:
+                with _open_image_safe(pngs[p_idx]) as im:
                     geoms[p_idx] = (im.width / w, im.height / h)
 
             mpos_path = tmp / "engraved.mpos"
@@ -264,7 +286,7 @@ def _render_musescore_crops(
                 x, y, w, h = (float(el.attrib[k]) * 100.0 / CROP_DPI for k in ("x", "y", "sx", "sy"))
                 box = CropBox(p_idx, x * sx, y * sy, (x + w) * sx, (y + h) * sy)
                 dest = crops_dir / f"m{ord_num:04d}-rendered.png"
-                with Image.open(pngs[p_idx]) as im:
+                with _open_image_safe(pngs[p_idx]) as im:
                     _save_framed_crop(
                         im,
                         (box.x0 - 64, box.y0 - 67, box.x1 + 53, box.y1 + 56),

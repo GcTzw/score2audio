@@ -12,6 +12,7 @@ import zipfile
 from score2audio.errors import ExitCode, Score2AudioError
 
 MAX_PDF_BYTES = 100 * 1024 * 1024
+MAX_PDF_PAGES = 100
 MAX_XML_BYTES = 32 * 1024 * 1024
 MAX_CONTAINER_BYTES = 64 * 1024
 MAX_MXL_ENTRIES = 256

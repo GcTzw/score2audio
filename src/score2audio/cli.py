@@ -412,6 +412,40 @@ def run_oneshot(
 
 
 @cli.command()
+@click.option("--port", type=int, default=8765, show_default=True, help="Localhost port (0 for random free port).")
+@click.option(
+    "--workspace",
+    "workspace_root",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Directory to store GUI job workspaces (defaults to ./score2audio-gui-jobs).",
+)
+@click.option("--no-open", is_flag=True, help="Start local server without automatically opening a browser tab.")
+@click.option("--musescore", type=click.Path(path_type=Path), default=None)
+@click.option("--audiveris", type=click.Path(path_type=Path), default=None)
+@click.option("--ffmpeg", type=click.Path(path_type=Path), default=None)
+def gui(
+    port: int,
+    workspace_root: Path | None,
+    no_open: bool,
+    musescore: Path | None,
+    audiveris: Path | None,
+    ffmpeg: Path | None,
+) -> None:
+    """Launch the local-first Score2Audio v2 Studio GUI in your default browser (127.0.0.1 only)."""
+    from score2audio.ui.gui_server import serve_gui
+
+    serve_gui(
+        workspace_root=workspace_root,
+        port=port,
+        open_browser=not no_open,
+        musescore_exe=musescore,
+        audiveris_exe=audiveris,
+        ffmpeg_exe=ffmpeg,
+    )
+
+
+@cli.command()
 @click.argument("kind", type=click.Choice(["patch", "bundle", "audit", "verification"]))
 def schema(kind: str) -> None:
     """Print JSON Schema for Score2Audio v2 data contracts."""
