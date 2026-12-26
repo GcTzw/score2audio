@@ -47,11 +47,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install package and security scanners
+      - name: Install security scanners and isolate project runtime dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e . bandit pip-audit
+          python -m pip install bandit pip-audit
+          python -m venv /tmp/s2a-audit-venv
+          /tmp/s2a-audit-venv/bin/pip install --upgrade pip
+          /tmp/s2a-audit-venv/bin/pip install .
+          /tmp/s2a-audit-venv/bin/pip freeze | grep -v '^score2audio==' > /tmp/s2a-reqs.txt
+          cat /tmp/s2a-reqs.txt
       - name: Run Bandit SAST (medium/high severity)
         run: bandit -r src -ll
-      - name: Run pip-audit dependency vulnerability scan
-        run: pip-audit --skip-editable
+      - name: Run pip-audit on project runtime dependencies
+        run: pip-audit -r /tmp/s2a-reqs.txt --no-deps --disable-pip
