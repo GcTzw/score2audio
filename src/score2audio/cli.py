@@ -1,0 +1,404 @@
+"""Unified cross-platform CLI entrypoint for Score2Audio v2.0."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+import click
+
+from score2audio import __version__
+from score2audio.config import run_doctor
+from score2audio.errors import ExitCode, Score2AudioError
+from score2audio.models import (
+    AuditReport,
+    IssueBundleV1,
+    ScorePatchV1,
+    VerificationReport,
+)
+from score2audio.pipeline import (
+    apply_patch_to_job,
+    audit_job,
+    ingest_job,
+    pack_job,
+    panel_job,
+    render_and_verify_job,
+    semantics_job,
+    watch_job,
+)
+from score2audio.workspace import JobWorkspace, new_job_id
+
+
+def _emit(payload: dict, as_json: bool) -> None:
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        for k, v in payload.items():
+            click.echo(f"{k}: {v}")
+
+
+@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+@click.version_option(__version__, prog_name="score2audio")
+def cli() -> None:
+    """Score2Audio v2: local-first sheet music PDF -> MusicXML -> verified audio CLI."""
+
+
+@cli.command()
+@click.option("--json", "as_json", is_flag=True, help="Output structured JSON.")
+@click.option("--no-probe", is_flag=True, help="Skip probing tool --version strings.")
+def doctor(as_json: bool, no_probe: bool) -> None:
+    """Inspect OS, Python packages, and external music engines (Windows/macOS/Linux)."""
+    rep = run_doctor(probe_versions=not no_probe)
+    if as_json:
+        click.echo(rep.model_dump_json(indent=2))
+        return
+    click.echo(f"Score2Audio {rep.app_version} | {rep.os_name} ({rep.arch}) | Python {rep.python_version}")
+    click.echo(f"Config: {rep.config_path}")
+    for name, st in rep.tools.items():
+        mark = "OK" if st.found else "MISSING"
+        extra = st.path if st.found else (st.install_hint or "")
+        click.echo(f"  [{mark:7s}] {name:10s} {extra}")
+    missing_pkgs = [p for p in rep.optional_packages if not p.installed]
+    if missing_pkgs:
+        click.echo("Optional Python extras not installed: " + ", ".join(f"{p.name}[{p.extra}]" for p in missing_pkgs))
+
+
+@cli.command()
+@click.argument("input_file", type=click.Path(path_type=Path))
+@click.option("--job", "job_dir", type=click.Path(path_type=Path), required=True, help="New job workspace directory.")
+@click.option("--source-pdf", type=click.Path(path_type=Path), default=None)
+@click.option("--reference", type=click.Path(path_type=Path), default=None)
+@click.option("--compare-score", type=click.Path(path_type=Path), default=None)
+@click.option("--omr", "omr_engine", default="audiveris", show_default=True)
+@click.option("--audiveris", "omr_exe", type=click.Path(path_type=Path), default=None)
+@click.option("--alt-omr", "alt_omr_engine", default=None, help="Optional second OMR engine (homr or oemer).")
+@click.option("--alt-omr-exe", type=click.Path(path_type=Path), default=None)
+@click.option("--pdf-dpi", type=click.Choice(["300", "350", "400"]), default="300")
+@click.option("--timeout", type=int, default=600)
+@click.option("--no-auto-vector-ref", is_flag=True, help="Skip automatic vector reference extraction.")
+@click.option("--json", "as_json", is_flag=True)
+def ingest(
+    input_file: Path,
+    job_dir: Path,
+    source_pdf: Path | None,
+    reference: Path | None,
+    compare_score: Path | None,
+    omr_engine: str,
+    omr_exe: Path | None,
+    alt_omr_engine: str | None,
+    alt_omr_exe: Path | None,
+    pdf_dpi: str,
+    timeout: int,
+    no_auto_vector_ref: bool,
+    as_json: bool,
+) -> None:
+    """Stage 1: Ingest a PDF, MusicXML, or MXL into an immutable job workspace."""
+    _, manifest = ingest_job(
+        input_file,
+        job_dir,
+        source_pdf=source_pdf,
+        reference_path=reference,
+        compare_score=compare_score,
+        omr_engine=omr_engine,
+        omr_exe=omr_exe,
+        alt_omr_engine=alt_omr_engine,
+        alt_omr_exe=alt_omr_exe,
+        pdf_dpi=int(pdf_dpi),
+        timeout=timeout,
+        auto_vector_ref=not no_auto_vector_ref,
+    )
+    _emit(manifest.model_dump(mode="json"), as_json)
+
+
+@cli.command()
+@click.argument("job_dir", type=click.Path(path_type=Path))
+@click.option("--compare-score", type=click.Path(path_type=Path), default=None)
+@click.option("--strict", is_flag=True, help="Exit 4 if any quality issues remain.")
+@click.option("--json", "as_json", is_flag=True)
+def audit(job_dir: Path, compare_score: Path | None, strict: bool, as_json: bool) -> None:
+    """Stage 2: Run deterministic notation, rhythm, reference, and dual-engine audits."""
+    ws = JobWorkspace(job_dir)
+    report, report_path = audit_job(ws, compare_score=compare_score)
+    out = report.model_dump(mode="json")
+    out["report_path"] = str(report_path)
+    _emit(out, as_json)
+    if strict and report.quality_issue_count > 0:
+        sys.exit(ExitCode.AUDIT_OR_OMR_BLOCKED)
+
+
+@cli.command()
+@click.argument("job_dir", type=click.Path(path_type=Path))
+@click.option("--musescore", type=click.Path(path_type=Path), default=None)
+@click.option("--extra-measure", "extra_measures", type=int, multiple=True)
+@click.option("--zip", "create_zip", is_flag=True, help="Also create ai-review-pack.zip (no full PDF).")
+@click.option("--json", "as_json", is_flag=True)
+def pack(
+    job_dir: Path,
+    musescore: Path | None,
+    extra_measures: tuple[int, ...],
+    create_zip: bool,
+    as_json: bool,
+) -> None:
+    """Stage 3: Extract suspect measure crops and XML snippets into an issue bundle."""
+    ws = JobWorkspace(job_dir)
+    bundle, bundle_path, zip_path = pack_job(
+        ws,
+        musescore_exe=musescore,
+        extra_suspect_measures=list(extra_measures) if extra_measures else None,
+        create_zip=create_zip,
+    )
+    payload = {
+        "bundle_path": str(bundle_path),
+        "zip_path": str(zip_path) if zip_path else None,
+        "total_issues": bundle.total_issues,
+        "bindings": bundle.bindings.model_dump(mode="json"),
+    }
+    _emit(payload, as_json)
+
+
+@cli.command("apply")
+@click.argument("job_dir", type=click.Path(path_type=Path))
+@click.option("--patch", "patch_path", type=click.Path(path_type=Path), required=True)
+@click.option("--min-confidence", type=float, default=0.85, show_default=True)
+@click.option("--require-human", is_flag=True, help="Defer all operations to human review.")
+@click.option("--no-duration-check", is_flag=True, help="Skip strict measure duration conservation check.")
+@click.option("--json", "as_json", is_flag=True)
+def apply_cmd(
+    job_dir: Path,
+    patch_path: Path,
+    min_confidence: float,
+    require_human: bool,
+    no_duration_check: bool,
+    as_json: bool,
+) -> None:
+    """Stage 4: Validate and atomically apply a score-patch-v1 (or legacy tempo patch)."""
+    ws = JobWorkspace(job_dir)
+    rep, rep_path = apply_patch_to_job(
+        ws,
+        patch_path,
+        min_confidence=min_confidence,
+        require_human=require_human,
+        enforce_duration=not no_duration_check,
+    )
+    out = rep.model_dump(mode="json")
+    out["report_path"] = str(rep_path)
+    _emit(out, as_json)
+    if rep.status == "rejected":
+        sys.exit(ExitCode.INPUT_ERROR)
+
+
+@cli.command()
+@click.argument("job_dir", type=click.Path(path_type=Path))
+@click.option("--json", "as_json", is_flag=True)
+def semantics(job_dir: Path, as_json: bool) -> None:
+    """Stage 5 helper: Export performance semantics summary for AI Pass 2 review."""
+    ws = JobWorkspace(job_dir)
+    summary, out_path = semantics_job(ws)
+    out = summary.model_dump(mode="json")
+    out["summary_path"] = str(out_path)
+    _emit(out, as_json)
+
+
+@cli.command()
+@click.argument("job_dir", type=click.Path(path_type=Path))
+@click.option("--format", "fmt", type=click.Choice(["mp3", "wav"]), default="mp3", show_default=True)
+@click.option("--tempo", type=int, default=88, show_default=True)
+@click.option("--strict/--no-strict", default=True, show_default=True)
+@click.option("--musescore", type=click.Path(path_type=Path), default=None)
+@click.option("--ffmpeg", type=click.Path(path_type=Path), default=None)
+@click.option("--oracle", type=click.Path(path_type=Path), default=None)
+@click.option("--reference-audio", type=click.Path(path_type=Path), default=None)
+@click.option("--timeout", type=int, default=300)
+@click.option("--json", "as_json", is_flag=True)
+def render(
+    job_dir: Path,
+    fmt: str,
+    tempo: int,
+    strict: bool,
+    musescore: Path | None,
+    ffmpeg: Path | None,
+    oracle: Path | None,
+    reference_audio: Path | None,
+    timeout: int,
+    as_json: bool,
+) -> None:
+    """Stage 6: Run audit gate, MIDI preflight, MuseScore audio export, and verification."""
+    ws = JobWorkspace(job_dir)
+    vrep, rep_path = render_and_verify_job(
+        ws,
+        fmt=fmt,
+        fallback_tempo=tempo,
+        strict=strict,
+        musescore_exe=musescore,
+        ffmpeg_exe=ffmpeg,
+        oracle_path=oracle,
+        reference_audio=reference_audio,
+        timeout=timeout,
+    )
+    out = vrep.model_dump(mode="json")
+    out["report_path"] = str(rep_path)
+    _emit(out, as_json)
+    if vrep.exit_code != ExitCode.OK:
+        sys.exit(vrep.exit_code)
+
+
+@cli.command()
+@click.argument("job_dir", type=click.Path(path_type=Path))
+@click.option("--out", "out_html", type=click.Path(path_type=Path), default=None)
+@click.option("--patch", "patch_path", type=click.Path(path_type=Path), default=None)
+@click.option("--musescore", type=click.Path(path_type=Path), default=None)
+def panel(job_dir: Path, out_html: Path | None, patch_path: Path | None, musescore: Path | None) -> None:
+    """Build standalone zero-network HTML panel for side-by-side & AI patch review."""
+    ws = JobWorkspace(job_dir)
+    dest = panel_job(ws, out_html=out_html, patch_path=patch_path, musescore_exe=musescore)
+    click.echo(str(dest))
+
+
+@cli.command()
+@click.argument("job_dir", type=click.Path(path_type=Path))
+@click.option("--format", "fmt", type=click.Choice(["mp3", "wav"]), default="mp3")
+@click.option("--tempo", type=int, default=88)
+@click.option("--musescore", type=click.Path(path_type=Path), default=None)
+@click.option("--ffmpeg", type=click.Path(path_type=Path), default=None)
+@click.option("--oracle", type=click.Path(path_type=Path), default=None)
+@click.option("--reference-audio", type=click.Path(path_type=Path), default=None)
+@click.option("--min-confidence", type=float, default=0.85)
+@click.option("--wait-seconds", type=int, default=1800)
+def watch(
+    job_dir: Path,
+    fmt: str,
+    tempo: int,
+    musescore: Path | None,
+    ffmpeg: Path | None,
+    oracle: Path | None,
+    reference_audio: Path | None,
+    min_confidence: float,
+    wait_seconds: int,
+) -> None:
+    """Watch job inbox/ for score-patch.json or confirmed.musicxml and auto-resume."""
+    ws = JobWorkspace(job_dir)
+    rc, result = watch_job(
+        ws,
+        fmt=fmt,
+        fallback_tempo=tempo,
+        musescore_exe=musescore,
+        ffmpeg_exe=ffmpeg,
+        oracle_path=oracle,
+        reference_audio=reference_audio,
+        min_confidence=min_confidence,
+        wait_seconds=wait_seconds,
+    )
+    click.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    sys.exit(rc)
+
+
+@cli.command("run")
+@click.argument("input_file", type=click.Path(path_type=Path))
+@click.option("--out", "out_root", type=click.Path(path_type=Path), default=Path("score2audio-output"))
+@click.option("--format", "fmt", type=click.Choice(["mp3", "wav"]), default="mp3")
+@click.option("--tempo", type=int, default=88)
+@click.option("--audiveris", type=click.Path(path_type=Path), default=None)
+@click.option("--musescore", type=click.Path(path_type=Path), default=None)
+@click.option("--ffmpeg", type=click.Path(path_type=Path), default=None)
+@click.option("--pdf-dpi", type=click.Choice(["300", "350", "400"]), default="300")
+@click.option("--reference-counts", "reference", type=click.Path(path_type=Path), default=None)
+@click.option("--source-pdf", type=click.Path(path_type=Path), default=None)
+@click.option("--compare-score", type=click.Path(path_type=Path), default=None)
+@click.option("--review-only", is_flag=True)
+@click.option("--strict", is_flag=True)
+@click.option("--timeout", type=int, default=600)
+@click.option("--json", "as_json", is_flag=True)
+def run_oneshot(
+    input_file: Path,
+    out_root: Path,
+    fmt: str,
+    tempo: int,
+    audiveris: Path | None,
+    musescore: Path | None,
+    ffmpeg: Path | None,
+    pdf_dpi: str,
+    reference: Path | None,
+    source_pdf: Path | None,
+    compare_score: Path | None,
+    review_only: bool,
+    strict: bool,
+    timeout: int,
+    as_json: bool,
+) -> None:
+    """One-shot deterministic pipeline (ingest -> audit -> optional render/verify)."""
+    job_dir = out_root / new_job_id()
+    ws, _ = ingest_job(
+        input_file,
+        job_dir,
+        source_pdf=source_pdf,
+        reference_path=reference,
+        compare_score=compare_score,
+        omr_exe=audiveris,
+        pdf_dpi=int(pdf_dpi),
+        timeout=timeout,
+        auto_vector_ref=False,
+    )
+    if review_only:
+        rep, rep_path = audit_job(ws)
+        if as_json:
+            payload = rep.model_dump(mode="json")
+            payload["report_path"] = str(rep_path)
+            click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            click.echo(str(rep_path))
+        if strict and rep.quality_issue_count > 0:
+            sys.exit(ExitCode.AUDIT_OR_OMR_BLOCKED)
+        return
+
+    vrep, rep_path = render_and_verify_job(
+        ws,
+        fmt=fmt,
+        fallback_tempo=tempo,
+        strict=strict,
+        musescore_exe=musescore,
+        ffmpeg_exe=ffmpeg,
+        timeout=timeout,
+    )
+    if as_json:
+        payload = vrep.model_dump(mode="json")
+        payload["report_path"] = str(rep_path)
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+    elif vrep.audio_path:
+        click.echo(str((ws.root / vrep.audio_path).resolve()))
+    else:
+        click.echo(vrep.error or vrep.status, err=True)
+    if vrep.exit_code != ExitCode.OK:
+        sys.exit(vrep.exit_code)
+
+
+@cli.command()
+@click.argument("kind", type=click.Choice(["patch", "bundle", "audit", "verification"]))
+def schema(kind: str) -> None:
+    """Print JSON Schema for Score2Audio v2 data contracts."""
+    mapping = {
+        "patch": ScorePatchV1,
+        "bundle": IssueBundleV1,
+        "audit": AuditReport,
+        "verification": VerificationReport,
+    }
+    click.echo(json.dumps(mapping[kind].model_json_schema(), ensure_ascii=False, indent=2))
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        cli.main(args=argv, standalone_mode=False)
+        return ExitCode.OK
+    except Score2AudioError as exc:
+        click.echo(exc.message, err=True)
+        return exc.code
+    except click.exceptions.Exit as exc:
+        return int(exc.exit_code)
+    except click.ClickException as exc:
+        exc.show()
+        return ExitCode.INPUT_ERROR
+    except KeyboardInterrupt:
+        return ExitCode.CANCELLED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

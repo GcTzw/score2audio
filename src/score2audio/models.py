@@ -1,0 +1,300 @@
+"""Pydantic v2 data contracts for Score2Audio v2.0."""
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class ToolStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    found: bool
+    path: str | None = None
+    version: str | None = None
+    source: str | None = None
+    install_hint: str | None = None
+
+
+class OptionalPackageStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    installed: bool
+    version: str | None = None
+    extra: str
+
+
+class DoctorReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["score2audio-doctor-v1"] = "score2audio-doctor-v1"
+    app_version: str
+    os_name: str
+    arch: str
+    python_version: str
+    config_path: str
+    tools: dict[str, ToolStatus]
+    optional_packages: list[OptionalPackageStatus]
+    ready_for_offline_audit: bool
+    ready_for_render: bool
+    ready_for_pdf_omr: bool
+
+
+class Issue(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    issue_id: str = ""
+    code: str
+    severity: Literal["blocker", "warning", "advisory"] = "blocker"
+    measure: str = "-"
+    measure_ordinal: int | None = None
+    page: int = 0
+    staff: str | None = None
+    voice: str | None = None
+    detail: str
+
+
+class AuditReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["score2audio-audit-v2"] = "score2audio-audit-v2"
+    score_path: str
+    score_sha256: str
+    pdf_sha256: str | None = None
+    reference_sha256: str | None = None
+    measure_count: int
+    reference_compared: bool = False
+    alt_engine_compared: bool = False
+    needs_rhythm_preflight: bool = False
+    quality_issues: list[Issue] = Field(default_factory=list)
+    rhythm_advisories: list[Issue] = Field(default_factory=list)
+    quality_issue_count: int = 0
+
+
+# --- Controlled Declarative Patch Schema (score2audio-patch-v1) ---
+
+AllowedPatchOp = Literal[
+    "set_tempo",
+    "set_note_pitch",
+    "set_note_duration",
+    "add_note_or_rest",
+    "remove_note_or_rest",
+    "set_tuplet_group",
+    "set_key_signature",
+    "set_time_signature",
+    "set_clef",
+    "set_octave_shift",
+    "set_dynamic",
+    "set_pedal",
+    "set_articulation",
+    "set_repeat_or_ending",
+]
+
+
+class PatchAuthor(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["ai", "human", "hybrid"] = "ai"
+    model: str | None = None
+    pass_name: str | None = None
+
+
+class PatchBindings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pdf_sha256: str | None = None
+    base_musicxml_sha256: str
+    audit_report_sha256: str | None = None
+    reference_sha256: str | None = None
+
+
+class PatchTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    measure: int = Field(..., ge=1, le=5000, description="1-based measure ordinal")
+    staff: str | None = Field(default="1")
+    voice: str | None = Field(default="1")
+    onset_quarter: str | None = Field(
+        default=None,
+        description="Exact rational quarter-note offset from measure start, e.g. '0', '1/2', '3/2'",
+    )
+    note_index: int | None = Field(
+        default=None,
+        ge=0,
+        description="0-based index among notes sharing the same measure/staff/voice/onset_quarter",
+    )
+
+
+class PatchOperation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., min_length=1, max_length=64)
+    issue_id: str | None = None
+    op: AllowedPatchOp
+    target: PatchTarget
+    before: dict[str, Any] | None = None
+    after: dict[str, Any] | None = None
+    confidence: float = Field(..., ge=0.0, le=1.0)
+    evidence: str = Field(..., min_length=3, max_length=1000)
+
+
+class HumanQuestion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    issue_id: str | None = None
+    measure: int = Field(..., ge=1, le=5000)
+    question: str = Field(..., min_length=3, max_length=1000)
+    options: list[str] = Field(default_factory=list, max_length=10)
+
+
+class ScorePatchV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["score2audio-patch-v1"] = "score2audio-patch-v1"
+    job_id: str | None = None
+    author: PatchAuthor = Field(default_factory=PatchAuthor)
+    bindings: PatchBindings
+    operations: list[PatchOperation] = Field(default_factory=list, max_length=128)
+    questions_for_human: list[HumanQuestion] = Field(default_factory=list, max_length=64)
+
+    @field_validator("operations")
+    @classmethod
+    def unique_operation_ids(cls, v: list[PatchOperation]) -> list[PatchOperation]:
+        ids = [op.id for op in v]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Patch operation IDs must be unique.")
+        return v
+
+
+class PatchApplyReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["score2audio-patch-apply-v1"] = "score2audio-patch-apply-v1"
+    status: Literal["applied", "deferred_to_human", "rejected"]
+    patch_sha256: str
+    base_musicxml_sha256: str
+    output_musicxml: str | None = None
+    output_musicxml_sha256: str | None = None
+    applied_operation_ids: list[str] = Field(default_factory=list)
+    deferred_operation_ids: list[str] = Field(default_factory=list)
+    questions_for_human: list[HumanQuestion] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+
+# --- Issue Bundle for AI Visual Inspection (score2audio-bundle-v1) ---
+
+
+class IssueBundleItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    issue_id: str
+    code: str
+    severity: Literal["blocker", "warning", "advisory"]
+    page: int
+    measure_ordinal: int | None = None
+    measure_label: str = "-"
+    detail: str
+    source_crop_path: str | None = None
+    rendered_crop_path: str | None = None
+    crop_status: Literal["ok", "unavailable"] = "unavailable"
+    crop_note: str | None = None
+    measure_xml: str | None = None
+    context_summary: dict[str, Any] = Field(default_factory=dict)
+    alt_engine_events: list[dict[str, Any]] = Field(default_factory=list)
+    allowed_ops: list[AllowedPatchOp] = Field(default_factory=list)
+
+
+class IssueBundleV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["score2audio-bundle-v1"] = "score2audio-bundle-v1"
+    job_id: str
+    created_at_utc: str
+    bindings: PatchBindings
+    measure_count: int
+    total_issues: int
+    items: list[IssueBundleItem] = Field(default_factory=list)
+
+
+class SemanticsSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["score2audio-semantics-v1"] = "score2audio-semantics-v1"
+    score_sha256: str
+    measure_count: int
+    tempo_marks: list[dict[str, Any]] = Field(default_factory=list)
+    repeats_and_endings: list[dict[str, Any]] = Field(default_factory=list)
+    dynamics: list[dict[str, Any]] = Field(default_factory=list)
+    pedals: list[dict[str, Any]] = Field(default_factory=list)
+    octave_shifts: list[dict[str, Any]] = Field(default_factory=list)
+    dynamic_like_lyrics: list[dict[str, Any]] = Field(default_factory=list)
+    unprinted_dynamic_overrides: list[dict[str, Any]] = Field(default_factory=list)
+    key_and_time_changes: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class JobManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["score2audio-job-v2"] = "score2audio-job-v2"
+    job_id: str
+    created_at_utc: str
+    state: Literal[
+        "INGESTED",
+        "AUDITED",
+        "BUNDLED",
+        "PATCH_PROPOSED",
+        "PATCH_VALIDATED",
+        "SEMANTIC_REVIEWED",
+        "RENDERED",
+        "VERIFIED",
+        "NEEDS_HUMAN_REVIEW",
+        "BLOCKED",
+    ] = "INGESTED"
+    source_input: str
+    source_kind: Literal["pdf", "musicxml", "mxl"]
+    source_sha256: str
+    pdf_path: str | None = None
+    pdf_sha256: str | None = None
+    reference_path: str | None = None
+    reference_sha256: str | None = None
+    recognized_musicxml: str | None = None
+    recognized_sha256: str | None = None
+    alt_musicxml: str | None = None
+    alt_sha256: str | None = None
+    active_musicxml: str | None = None
+    active_sha256: str | None = None
+    version: int = 0
+    ai_patch_rounds: int = 0
+    latest_audit_report: str | None = None
+    latest_audit_sha256: str | None = None
+    latest_bundle: str | None = None
+    latest_verification: str | None = None
+    history: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class VerificationReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["score2audio-verification-v2"] = "score2audio-verification-v2"
+    status: Literal[
+        "verified_oracle",
+        "preview_ready",
+        "needs_review",
+        "playback_mismatch",
+        "blocked",
+        "render_failed",
+    ]
+    exit_code: int
+    score_sha256: str
+    rhythm_preflight: Literal["passed", "blocked", "not_run", "not_needed"] = "not_run"
+    audio_path: str | None = None
+    midi_path: str | None = None
+    audio_check: dict[str, Any] | None = None
+    midi_check: dict[str, Any] | None = None
+    expression_source_issues: list[dict[str, Any]] = Field(default_factory=list)
+    audio_comparison: dict[str, Any] | None = None
+    suspect_measures_from_audio: list[int] = Field(default_factory=list)
+    review_note: str = "核對音高、節奏、全部頁面、反覆及跳段；無獨立播放標準時僅為試聽版。"
+    error: str | None = None

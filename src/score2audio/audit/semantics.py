@@ -1,0 +1,139 @@
+"""Extract structured performance semantics summary for AI Pass 2 review."""
+from __future__ import annotations
+
+import re
+from xml.etree import ElementTree as ET
+
+from score2audio.audit.rules import inspect_unprinted_dynamics
+from score2audio.models import SemanticsSummary
+from score2audio.xml_score import iter_measure_states, split_ns
+
+_DYNAMIC_LIKE_RE = re.compile(
+    r"^(ppp|pp|p|mp|mf|f|ff|fff|fp|sf|sfz|fz|rfz|cresc\.?|dim\.?|rit\.?|accel\.?)$",
+    re.IGNORECASE,
+)
+
+
+def summarize_semantics(root: ET.Element, ns: str, *, score_sha256: str) -> SemanticsSummary:
+    states = iter_measure_states(root, ns)
+    tempo_marks: list[dict] = []
+    repeats_and_endings: list[dict] = []
+    dynamics: list[dict] = []
+    pedals: list[dict] = []
+    octave_shifts: list[dict] = []
+    dynamic_like_lyrics: list[dict] = []
+    key_and_time_changes: list[dict] = []
+
+    prev_fifths: int | None = None
+    prev_time: tuple[int, int] | None = None
+
+    for st in states:
+        if prev_fifths != st.fifths or prev_time != (st.beats, st.beat_type):
+            key_and_time_changes.append(
+                {
+                    "measure": st.ordinal,
+                    "label": st.number,
+                    "page": st.page,
+                    "fifths": st.fifths,
+                    "time": f"{st.beats}/{st.beat_type}",
+                }
+            )
+            prev_fifths = st.fifths
+            prev_time = (st.beats, st.beat_type)
+
+        for barline in st.element.findall(ns + "barline"):
+            loc = barline.attrib.get("location", "right")
+            rep = barline.find(ns + "repeat")
+            end = barline.find(ns + "ending")
+            if rep is not None or end is not None:
+                repeats_and_endings.append(
+                    {
+                        "measure": st.ordinal,
+                        "label": st.number,
+                        "location": loc,
+                        "repeat": rep.attrib.get("direction") if rep is not None else None,
+                        "ending_number": end.attrib.get("number") if end is not None else None,
+                        "ending_type": end.attrib.get("type") if end is not None else None,
+                    }
+                )
+
+        for direction in st.element.findall(ns + "direction"):
+            staff = direction.findtext(ns + "staff") or "1"
+            sound = direction.find(ns + "sound")
+            if sound is not None and "tempo" in sound.attrib:
+                tempo_marks.append(
+                    {
+                        "measure": st.ordinal,
+                        "label": st.number,
+                        "bpm": sound.attrib.get("tempo"),
+                        "staff": staff,
+                    }
+                )
+            for dt in direction.findall(ns + "direction-type"):
+                for child in dt:
+                    _, local = split_ns(child.tag)
+                    if local == "dynamics":
+                        marks = [split_ns(c.tag)[1] for c in child]
+                        if marks:
+                            dynamics.append(
+                                {
+                                    "measure": st.ordinal,
+                                    "label": st.number,
+                                    "staff": staff,
+                                    "marks": marks,
+                                }
+                            )
+                    elif local == "pedal":
+                        pedals.append(
+                            {
+                                "measure": st.ordinal,
+                                "label": st.number,
+                                "staff": staff,
+                                "type": child.attrib.get("type"),
+                            }
+                        )
+                    elif local == "octave-shift":
+                        octave_shifts.append(
+                            {
+                                "measure": st.ordinal,
+                                "label": st.number,
+                                "staff": staff,
+                                "type": child.attrib.get("type"),
+                                "size": child.attrib.get("size", "8"),
+                            }
+                        )
+                    elif local in ("segno", "coda"):
+                        repeats_and_endings.append(
+                            {
+                                "measure": st.ordinal,
+                                "label": st.number,
+                                "jump_symbol": local,
+                            }
+                        )
+
+        for note in st.element.findall(ns + "note"):
+            for lyr in note.findall(ns + "lyric"):
+                txt = (lyr.findtext(ns + "text") or "").strip()
+                if txt and _DYNAMIC_LIKE_RE.match(txt):
+                    dynamic_like_lyrics.append(
+                        {
+                            "measure": st.ordinal,
+                            "label": st.number,
+                            "text": txt,
+                            "note": "歌詞字樣與力度／速度縮寫相同，確認未誤轉為力度記號。",
+                        }
+                    )
+
+    unprinted = [i.model_dump(mode="json") for i in inspect_unprinted_dynamics(root, ns)]
+    return SemanticsSummary(
+        score_sha256=score_sha256,
+        measure_count=len(states),
+        tempo_marks=tempo_marks,
+        repeats_and_endings=repeats_and_endings,
+        dynamics=dynamics,
+        pedals=pedals,
+        octave_shifts=octave_shifts,
+        dynamic_like_lyrics=dynamic_like_lyrics,
+        unprinted_dynamic_overrides=unprinted,
+        key_and_time_changes=key_and_time_changes,
+    )

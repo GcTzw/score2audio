@@ -1,0 +1,322 @@
+"""SMF MIDI parser, independent Playback Oracle v1/v2, and audio-seconds-to-measure mapper."""
+from __future__ import annotations
+
+from bisect import bisect_left
+from collections import Counter
+from fractions import Fraction
+from pathlib import Path
+import struct
+from xml.etree import ElementTree as ET
+
+from score2audio.xml_score import iter_measure_states, read_score_file
+
+MAX_MIDI_BYTES = 16_000_000
+
+
+def read_midi(path: Path) -> dict:
+    b = Path(path).read_bytes()
+    if len(b) > MAX_MIDI_BYTES or b[:4] != b"MThd" or len(b) < 14:
+        raise ValueError("MIDI 格式或大小不符。")
+    n = int.from_bytes(b[4:8], "big")
+    fmt, nt, res = struct.unpack(">HHH", b[8:14])
+    if fmt not in (0, 1) or not 0 < nt <= 128 or not 0 < res < 32768:
+        raise ValueError("只支援四分音符 tick 計時的 MIDI 0/1。")
+
+    off = 8 + n
+    notes: list[tuple[int, int, int, int]] = []
+    releases: list[tuple[int, int, int]] = []
+    tempos: list[tuple[int, float]] = []
+    pedals: list[tuple[int, int, int]] = []
+    len_off: list[int] = []
+
+    for _ in range(nt):
+        if b[off : off + 4] != b"MTrk":
+            raise ValueError("MIDI 缺少軌道。")
+        trk_len = int.from_bytes(b[off + 4 : off + 8], "big")
+        t = b[off + 8 : off + 8 + trk_len]
+        off += 8 + trk_len
+        if len(t) != trk_len:
+            raise ValueError("MIDI 軌道截斷。")
+        i = 0
+        tick = 0
+        status: int | None = None
+
+        def read_var(pos: int) -> tuple[int, int]:
+            value = 0
+            for _ in range(4):
+                q = t[pos]
+                pos += 1
+                value = (value << 7) + (q & 127)
+                if q < 128:
+                    return value, pos
+            raise ValueError("MIDI 可變長度欄位錯誤。")
+
+        while i < len(t):
+            dt, i = read_var(i)
+            tick += dt
+            current = t[i]
+            if current >= 128:
+                status = current
+                i += 1
+            if status is None:
+                raise ValueError("MIDI 狀態不完整。")
+            if status == 255:
+                k = t[i]
+                i += 1
+                size, i = read_var(i)
+                if k == 81 and size == 3:
+                    v = int.from_bytes(t[i : i + size], "big")
+                    if not v:
+                        raise ValueError("MIDI 速度不能是零。")
+                    tempos.append((tick, 60_000_000 / v))
+                i += size
+                status = None
+            elif status in (240, 247):
+                size, i = read_var(i)
+                i += size
+                status = None
+            elif status >= 240:
+                raise ValueError("MIDI 含未支援的事件。")
+            else:
+                kind = status & 240
+                channel = status & 15
+                if kind == 144 and t[i + 1] > 0:
+                    notes.append((tick, t[i], t[i + 1], channel))
+                if kind == 128 or (kind == 144 and t[i + 1] == 0):
+                    releases.append((tick, t[i], channel))
+                if kind == 176 and t[i] == 64:
+                    pedals.append((tick, t[i + 1], channel))
+                i += 1 if kind in (192, 208) else 2
+            if i > len(t):
+                raise ValueError("MIDI 事件截斷。")
+        len_off.append(tick)
+
+    if not notes:
+        raise ValueError("MIDI 沒有可播放的音符。")
+    return {
+        "ticksPerQuarter": res,
+        "notes": notes,
+        "releases": releases,
+        "tempos": tempos,
+        "pedals": pedals,
+        "ticks": max(len_off),
+    }
+
+
+def summarize_midi(result: dict, expected: dict | None = None) -> dict:
+    notes = result["notes"]
+    q = result["ticksPerQuarter"]
+
+    def to_tick(value) -> Fraction:
+        return Fraction(str(value)) * q
+
+    def beat(t: int | Fraction) -> str:
+        return str(Fraction(t, q))
+
+    summary: dict = {
+        "noteOns": len(notes),
+        "tempo": [
+            {"quarter": str(Fraction(t, q)), "bpm": round(b, 3)}
+            for t, b in sorted(set(result["tempos"]))
+        ],
+        "velocityRange": [min(x[2] for x in notes), max(x[2] for x in notes)],
+        "sustainMessages": len(result["pedals"]),
+        "quarters": str(Fraction(result["ticks"], q)),
+    }
+    if expected is None:
+        summary.update(
+            verification="playback evidence only; no independent reference oracle",
+            failures=[],
+        )
+        return summary
+
+    schema = expected.get("schema")
+    if schema not in ("score2audio-playback-oracle-v1", "score2audio-playback-oracle-v2"):
+        raise ValueError("驗收譜的格式不支援。")
+
+    failures: list[dict] = []
+    actual = Counter((t, p) for t, p, _, _ in notes)
+    gold = Counter((to_tick(qt), p) for qt, p in expected["noteOns"])
+    if gold != actual:
+        failures.append(
+            {
+                "kind": "pitch/onset",
+                "missing": [[beat(t), p, n] for (t, p), n in (gold - actual).items()],
+                "extra": [[beat(t), p, n] for (t, p), n in (actual - gold).items()],
+            }
+        )
+    for qt, b in expected.get("requireTempo", []):
+        if not any(t == to_tick(qt) and abs(v - b) < 0.02 for t, v in result["tempos"]):
+            failures.append({"kind": "tempo", "quarter": qt, "bpm": b})
+
+    by_note: dict[tuple, list[int]] = {}
+    for t, p, v, _ in notes:
+        by_note.setdefault((t, p), []).append(v)
+    for p1, p2, gap in expected.get("velocityGap", []):
+        a = by_note.get((to_tick(p1[0]), p1[1]), [])
+        b = by_note.get((to_tick(p2[0]), p2[1]), [])
+        if len(a) != 1 or len(b) != 1 or b[0] - a[0] < gap:
+            failures.append({"kind": "expression.velocity", "quiet": p1, "loud": p2, "minGap": gap})
+
+    if schema.endswith("-v2"):
+        if not all(k in expected for k in ("releaseWindows", "pedalTransitions", "velocityStable")):
+            raise ValueError("v2 驗收需包含放鍵時間窗、踏板事件及力度比對欄位。")
+        observed: dict[tuple[int, int], list[int]] = {}
+        for t, p, c in result["releases"]:
+            observed.setdefault((c, p), []).append(t)
+        windows: dict[tuple[int, int], list[tuple[Fraction, Fraction]]] = {}
+        for begin, end, p, c in expected["releaseWindows"]:
+            if to_tick(begin) > to_tick(end):
+                raise ValueError("放鍵時間窗起訖顛倒。")
+            windows.setdefault((c, p), []).append((to_tick(begin), to_tick(end)))
+        if sum(map(len, windows.values())) != len(expected["noteOns"]):
+            raise ValueError("v2 每個預期起音都要有一個放鍵時間窗。")
+        for c, p in sorted(observed.keys() | windows.keys()):
+            got = sorted(observed.get((c, p), []))
+            slots = sorted(windows.get((c, p), []), key=lambda x: x[1])
+            original = got.copy()
+            unmatched: list[tuple[Fraction, Fraction]] = []
+            for lo, hi in slots:
+                k = bisect_left(got, lo)
+                if k == len(got) or got[k] > hi:
+                    unmatched.append((lo, hi))
+                else:
+                    got.pop(k)
+            if unmatched or got:
+                failures.append(
+                    {
+                        "kind": "duration.release",
+                        "channel": c,
+                        "pitch": p,
+                        "observed": [beat(x) for x in original],
+                        "missing": [[beat(lo), beat(hi)] for lo, hi in unmatched],
+                        "extra": [beat(x) for x in got],
+                    }
+                )
+
+        states: dict[int, bool] = {}
+        changes: list[tuple[int, int, int]] = []
+        for t, v, c in sorted(result["pedals"], key=lambda row: row[0]):
+            down = v >= 64
+            if states.get(c, False) == down:
+                continue
+            states[c] = down
+            changes.append((t, int(down), c))
+        tolerance = to_tick(expected.get("pedalToleranceQuarter", 0))
+        if not 0 <= tolerance <= Fraction(q, 8):
+            raise ValueError("踏板容差須介於零與八分之一拍。")
+        gold_pedal = sorted((to_tick(qt), int(down), c) for qt, down, c in expected["pedalTransitions"])
+        actual_pedal = sorted(changes)
+        if len(gold_pedal) != len(actual_pedal) or any(
+            a[1:] != b[1:] or abs(a[0] - b[0]) > tolerance for a, b in zip(gold_pedal, actual_pedal)
+        ):
+            failures.append(
+                {
+                    "kind": "expression.pedal",
+                    "expected": [[beat(t), d, c] for t, d, c in gold_pedal],
+                    "observed": [[beat(t), d, c] for t, d, c in actual_pedal],
+                }
+            )
+        for p1, p2, maxgap in expected["velocityStable"]:
+            a = by_note.get((to_tick(p1[0]), p1[1]), [])
+            b = by_note.get((to_tick(p2[0]), p2[1]), [])
+            if len(a) != 1 or len(b) != 1 or abs(b[0] - a[0]) > maxgap:
+                failures.append(
+                    {
+                        "kind": "expression.unexpected_velocity_change",
+                        "first": p1,
+                        "second": p2,
+                        "maxGap": maxgap,
+                    }
+                )
+        summary.update(
+            verification="independent authored playback oracle (MIDI only; voice attribution and audio waveform not verified)",
+            releaseEvents=len(result["releases"]),
+            pedalTransitions=[[beat(t), d, c] for t, d, c in changes],
+            failures=failures,
+        )
+        return summary
+
+    summary.update(
+        verification="independent authored playback oracle: pitch, onset, requested tempo and velocity relations",
+        failures=failures,
+    )
+    return summary
+
+
+def source_expression_issues(score_path: Path, expected: dict | None) -> list[dict]:
+    """Optional source assertion for a score expected to have no unwritten dynamic overrides."""
+    if not expected or not expected.get("forbidUnprintedDynamics"):
+        return []
+    root = ET.parse(score_path).getroot()
+    for e in root.iter():
+        e.tag = e.tag.rsplit("}", 1)[-1]
+    failures: list[dict] = []
+
+    def explicit(el: ET.Element) -> bool:
+        return el.tag == "dynamics" and el.get("print-object") != "no" and len(el) > 0
+
+    for part in root.findall("part"):
+        for ordinal, m in enumerate(part.findall("measure"), 1):
+            for e in m:
+                if e.tag == "direction" and any("dynamics" in p.attrib for p in e.findall("sound")):
+                    if e.get("print-object") == "no" or not any(
+                        explicit(x)
+                        for y in e.findall("direction-type")
+                        for x in y
+                        if y.get("print-object") != "no"
+                    ):
+                        failures.append(
+                            {"kind": "expression.unprinted_dynamic", "part": part.get("id"), "bar": ordinal}
+                        )
+                elif (e.tag == "sound" and "dynamics" in e.attrib) or (
+                    e.tag == "note" and "dynamics" in e.attrib
+                ):
+                    failures.append(
+                        {"kind": "expression.unprinted_dynamic", "part": part.get("id"), "bar": ordinal}
+                    )
+    return failures
+
+
+def map_seconds_to_measures(
+    score_path: Path,
+    midi_data: dict,
+    time_ranges: list[tuple[float, float]],
+) -> list[int]:
+    """Map candidate audio time ranges [start_sec, end_sec] back to 1-based measure ordinals."""
+    if not time_ranges:
+        return []
+    root, ns, _ = read_score_file(score_path)
+    states = iter_measure_states(root, ns)
+    q = midi_data["ticksPerQuarter"]
+    tempos = sorted(midi_data.get("tempos") or [(0, 120.0)], key=lambda x: x[0])
+    if tempos[0][0] > 0:
+        tempos.insert(0, (0, tempos[0][1]))
+
+    def quarter_to_sec(target_q: float) -> float:
+        target_tick = target_q * q
+        sec = 0.0
+        for idx, (t0, bpm) in enumerate(tempos):
+            t1 = tempos[idx + 1][0] if idx + 1 < len(tempos) else target_tick
+            if target_tick <= t0:
+                break
+            seg_end = min(target_tick, t1)
+            sec += ((seg_end - t0) / q) * (60.0 / bpm)
+            if target_tick <= t1:
+                break
+        return sec
+
+    measure_spans: list[tuple[int, float, float]] = []
+    cur_q = Fraction(0)
+    for st in states:
+        start_s = quarter_to_sec(float(cur_q))
+        cur_q += st.expected_quarters
+        end_s = quarter_to_sec(float(cur_q))
+        measure_spans.append((st.ordinal, start_s, end_s))
+
+    hits: set[int] = set()
+    for lo, hi in time_ranges:
+        for ord_num, ms_lo, ms_hi in measure_spans:
+            if ms_hi >= lo and ms_lo <= hi:
+                hits.add(ord_num)
+    return sorted(hits)

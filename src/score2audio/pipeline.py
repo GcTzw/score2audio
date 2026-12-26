@@ -1,0 +1,647 @@
+"""High-level Score2Audio v2 pipeline orchestrator shared by CLI and MCP server."""
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+import shutil
+import time
+
+from score2audio.adapters.ffmpeg import FFmpegAdapter
+from score2audio.adapters.musescore import MuseScoreAdapter, validate_audio_file, validate_midi_file
+from score2audio.adapters.omr import build_omr_adapter
+from score2audio.audit.compare import compare_scores
+from score2audio.audit.rules import assign_issue_ids, inspect_quality, inspect_rhythm
+from score2audio.audit.semantics import summarize_semantics
+from score2audio.audit.vector_ref import extract_vector_reference
+from score2audio.bundle.packer import build_issue_bundle
+from score2audio.errors import ExitCode, Score2AudioError
+from score2audio.models import (
+    AuditReport,
+    IssueBundleV1,
+    JobManifest,
+    PatchApplyReport,
+    ScorePatchV1,
+    SemanticsSummary,
+    VerificationReport,
+)
+from score2audio.patch.engine import apply_patch_bytes
+from score2audio.ui.panel_builder import build_offline_panel
+from score2audio.verify.audio_compare import compare_audio_files, extract_suspect_candidate_ranges
+from score2audio.verify.midi_oracle import (
+    map_seconds_to_measures,
+    read_midi,
+    source_expression_issues,
+    summarize_midi,
+)
+from score2audio.workspace import (
+    JobWorkspace,
+    read_json_limited,
+    sha256_file,
+    utc_now_iso,
+    write_json_atomic,
+)
+from score2audio.xml_score import (
+    apply_fallback_tempo,
+    read_score_file,
+    serialize_score,
+    validate_pdf_input,
+)
+
+
+def ingest_job(
+    input_path: Path,
+    job_dir: Path,
+    *,
+    source_pdf: Path | None = None,
+    reference_path: Path | None = None,
+    compare_score: Path | None = None,
+    omr_engine: str = "audiveris",
+    omr_exe: str | Path | None = None,
+    alt_omr_engine: str | None = None,
+    alt_omr_exe: str | Path | None = None,
+    pdf_dpi: int = 300,
+    timeout: int = 600,
+    auto_vector_ref: bool = True,
+) -> tuple[JobWorkspace, JobManifest]:
+    """Stage 1: Ingest PDF/MusicXML/MXL into an immutable job workspace."""
+    src = Path(input_path)
+    if not src.is_file() or src.stat().st_size == 0:
+        raise Score2AudioError(ExitCode.INPUT_ERROR, f"輸入檔不存在或為空：{src}")
+    ext = src.suffix.lower()
+    if ext not in (".pdf", ".musicxml", ".xml", ".mxl"):
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "輸入檔須為 .pdf、.musicxml、.xml 或 .mxl。")
+
+    is_pdf = ext == ".pdf"
+    if is_pdf:
+        validate_pdf_input(src)
+        if source_pdf is not None:
+            raise Score2AudioError(ExitCode.INPUT_ERROR, "--source-pdf 只用於 MusicXML 輸入。")
+        effective_pdf = src.resolve()
+    else:
+        effective_pdf = source_pdf.resolve() if source_pdf else None
+        if effective_pdf is not None:
+            validate_pdf_input(effective_pdf)
+
+    if reference_path is not None and not Path(reference_path).is_file():
+        raise Score2AudioError(ExitCode.INPUT_ERROR, f"找不到對照檔：{reference_path}")
+
+    ws = JobWorkspace(job_dir)
+    source_kind = "pdf" if is_pdf else ("mxl" if ext == ".mxl" else "musicxml")
+    manifest = ws.create(
+        source_input=src,
+        source_kind=source_kind,
+        pdf_path=effective_pdf,
+        reference_path=Path(reference_path) if reference_path else None,
+    )
+
+    # Auto-extract vector reference if PDF and no reference supplied
+    if effective_pdf is not None and manifest.reference_path is None and auto_vector_ref:
+        try:
+            ref_data = extract_vector_reference(effective_pdf)
+            ref_out = write_json_atomic(ws.root / "reference.vector.json", ref_data)
+            manifest.reference_path = str(ref_out.relative_to(ws.root))
+            manifest.reference_sha256 = sha256_file(ref_out)
+        except (Score2AudioError, ValueError, OSError):
+            # Scanned or unsupported vector layout; degrade cleanly without failing ingest.
+            pass
+
+    # Primary OMR if PDF
+    score_source = src
+    if is_pdf:
+        adapter = build_omr_adapter(omr_engine, omr_exe)
+        omr_dir = ws.root / f"omr-{adapter.name}"
+        score_source = adapter.transcribe(effective_pdf, omr_dir, dpi=pdf_dpi, timeout=timeout)
+
+    root, ns, _ = read_score_file(score_source)
+    recognized_bytes = serialize_score(root, ns)
+    ver_path, ver_sha = ws.save_version(manifest, recognized_bytes, label="recognized")
+    manifest.recognized_musicxml = str(ver_path.relative_to(ws.root))
+    manifest.recognized_sha256 = ver_sha
+
+    # Optional secondary OMR or user-supplied comparison score
+    alt_source: Path | None = None
+    if compare_score is not None:
+        alt_source = Path(compare_score)
+    elif is_pdf and alt_omr_engine:
+        alt_adapter = build_omr_adapter(alt_omr_engine, alt_omr_exe)
+        alt_dir = ws.root / f"omr-alt-{alt_adapter.name}"
+        alt_source = alt_adapter.transcribe(effective_pdf, alt_dir, dpi=pdf_dpi, timeout=timeout)
+
+    if alt_source is not None:
+        alt_root, alt_ns, _ = read_score_file(alt_source)
+        alt_bytes = serialize_score(alt_root, alt_ns)
+        alt_target = ws.versions_dir / "alt-engine.musicxml"
+        with alt_target.open("xb") as f:
+            f.write(alt_bytes)
+        manifest.alt_musicxml = str(alt_target.relative_to(ws.root))
+        manifest.alt_sha256 = sha256_file(alt_target)
+
+    ws.save_manifest(manifest)
+    return ws, manifest
+
+
+def audit_job(
+    ws: JobWorkspace,
+    *,
+    compare_score: Path | None = None,
+) -> tuple[AuditReport, Path]:
+    """Stage 2: Run deterministic quality, rhythm, vector-reference, and dual-engine audits."""
+    manifest = ws.load_manifest()
+    score_path = ws.resolve_rel(manifest.active_musicxml)
+    if score_path is None or not score_path.is_file():
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "工作目錄沒有有效的 active MusicXML。")
+
+    root, ns, measure_count = read_score_file(score_path)
+    pdf_path = ws.resolve_rel(manifest.pdf_path)
+    ref_path = ws.resolve_rel(manifest.reference_path)
+
+    q_res = inspect_quality(root, ns, reference_path=ref_path, source_pdf=pdf_path)
+    issues = list(q_res.issues)
+
+    alt_path = Path(compare_score) if compare_score else ws.resolve_rel(manifest.alt_musicxml)
+    alt_compared = False
+    if alt_path is not None and alt_path.is_file():
+        alt_root, alt_ns, _ = read_score_file(alt_path)
+        issues.extend(compare_scores(root, ns, alt_root, alt_ns))
+        alt_compared = True
+
+    needs_preflight, advisories = inspect_rhythm(root, ns)
+    assign_issue_ids(issues, prefix="ISS")
+    assign_issue_ids(advisories, prefix="ADV")
+
+    report = AuditReport(
+        score_path=str(score_path),
+        score_sha256=sha256_file(score_path),
+        pdf_sha256=sha256_file(pdf_path) if (pdf_path and pdf_path.is_file()) else None,
+        reference_sha256=sha256_file(ref_path) if (ref_path and ref_path.is_file()) else None,
+        measure_count=measure_count,
+        reference_compared=q_res.reference_compared,
+        alt_engine_compared=alt_compared,
+        needs_rhythm_preflight=needs_preflight,
+        quality_issues=issues,
+        rhythm_advisories=advisories,
+        quality_issue_count=len(issues),
+    )
+    out_path = write_json_atomic(ws.audits_dir / f"audit-v{manifest.version:03d}.json", report)
+    manifest.latest_audit_report = str(out_path.relative_to(ws.root))
+    manifest.latest_audit_sha256 = sha256_file(out_path)
+    manifest.state = "AUDITED"
+    ws.save_manifest(manifest)
+    return report, out_path
+
+
+def pack_job(
+    ws: JobWorkspace,
+    *,
+    musescore_exe: str | Path | None = None,
+    extra_suspect_measures: list[int] | None = None,
+    create_zip: bool = False,
+) -> tuple[IssueBundleV1, Path, Path | None]:
+    """Stage 3: Build minimal-disclosure issue bundle (measure crops + XML snippets)."""
+    manifest = ws.load_manifest()
+    if not manifest.latest_audit_report:
+        audit_report, audit_path = audit_job(ws)
+        manifest = ws.load_manifest()
+    else:
+        audit_path = ws.resolve_rel(manifest.latest_audit_report)
+        assert audit_path is not None
+        audit_report = AuditReport.model_validate(read_json_limited(audit_path))
+
+    score_path = ws.resolve_rel(manifest.active_musicxml)
+    assert score_path is not None
+    bundle_dir = ws.bundles_dir / f"bundle-v{manifest.version:03d}"
+    if bundle_dir.exists():
+        bundle_dir = ws.bundles_dir / f"bundle-v{manifest.version:03d}-{int(time.time())}"
+
+    bundle, bundle_path, zip_path = build_issue_bundle(
+        job_id=manifest.job_id,
+        score_path=score_path,
+        audit_report=audit_report,
+        audit_report_sha256=sha256_file(audit_path),
+        out_dir=bundle_dir,
+        pdf_path=ws.resolve_rel(manifest.pdf_path),
+        alt_score_path=ws.resolve_rel(manifest.alt_musicxml),
+        musescore_exe=musescore_exe,
+        extra_suspect_measures=extra_suspect_measures,
+        create_zip=create_zip,
+    )
+    manifest.latest_bundle = str(bundle_path.relative_to(ws.root))
+    manifest.state = "BUNDLED"
+    ws.save_manifest(manifest)
+    return bundle, bundle_path, zip_path
+
+
+def apply_patch_to_job(
+    ws: JobWorkspace,
+    patch_path: Path,
+    *,
+    min_confidence: float = 0.85,
+    require_human: bool = False,
+    enforce_duration: bool = True,
+) -> tuple[PatchApplyReport, Path]:
+    """Stage 4: Validate and atomically apply a declarative patch to produce a new score version."""
+    manifest = ws.load_manifest()
+    score_path = ws.resolve_rel(manifest.active_musicxml)
+    if score_path is None or not score_path.is_file():
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "工作目錄沒有 active MusicXML。")
+
+    raw_patch = read_json_limited(patch_path, max_bytes=2_000_000)
+    new_bytes, apply_report = apply_patch_bytes(
+        score_path.read_bytes(),
+        raw_patch,
+        pdf_path=ws.resolve_rel(manifest.pdf_path),
+        reference_path=ws.resolve_rel(manifest.reference_path),
+        audit_report_sha256=manifest.latest_audit_sha256,
+        min_confidence=min_confidence,
+        require_human=require_human,
+        enforce_duration_conservation=enforce_duration,
+    )
+
+    round_num = manifest.ai_patch_rounds + 1
+    saved_patch = ws.patches_dir / f"patch-r{round_num:03d}.json"
+    write_json_atomic(saved_patch, raw_patch)
+
+    if new_bytes is not None and apply_report.status == "applied":
+        out_path, out_sha = ws.save_version(manifest, new_bytes, label=f"patched-r{round_num:03d}")
+        apply_report.output_musicxml = str(out_path.relative_to(ws.root))
+        apply_report.output_musicxml_sha256 = out_sha
+        manifest.ai_patch_rounds = round_num
+        manifest.state = (
+            "NEEDS_HUMAN_REVIEW"
+            if (apply_report.deferred_operation_ids or apply_report.questions_for_human)
+            else "PATCH_VALIDATED"
+        )
+    elif apply_report.status == "deferred_to_human":
+        manifest.state = "NEEDS_HUMAN_REVIEW"
+
+    report_path = write_json_atomic(ws.patches_dir / f"patch-r{round_num:03d}-report.json", apply_report)
+    ws.save_manifest(manifest)
+    return apply_report, report_path
+
+
+def semantics_job(ws: JobWorkspace) -> tuple[SemanticsSummary, Path]:
+    """Stage 5 helper: Produce structured performance semantics summary for AI Pass 2."""
+    manifest = ws.load_manifest()
+    score_path = ws.resolve_rel(manifest.active_musicxml)
+    if score_path is None or not score_path.is_file():
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "工作目錄沒有 active MusicXML。")
+    root, ns, _ = read_score_file(score_path)
+    summary = summarize_semantics(root, ns, score_sha256=sha256_file(score_path))
+    out_path = write_json_atomic(ws.audits_dir / f"semantics-v{manifest.version:03d}.json", summary)
+    manifest.state = "SEMANTIC_REVIEWED"
+    ws.save_manifest(manifest)
+    return summary, out_path
+
+
+def render_and_verify_job(
+    ws: JobWorkspace,
+    *,
+    fmt: str = "mp3",
+    fallback_tempo: int = 88,
+    strict: bool = True,
+    musescore_exe: str | Path | None = None,
+    ffmpeg_exe: str | Path | None = None,
+    oracle_path: Path | None = None,
+    reference_audio: Path | None = None,
+    timeout: int = 300,
+) -> tuple[VerificationReport, Path]:
+    """Stage 6: Run audit gate, MIDI preflight, render audio, and verify MIDI/FFmpeg/A2."""
+    if fmt not in ("mp3", "wav"):
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "格式須為 mp3 或 wav。")
+    if not 20 <= fallback_tempo <= 300:
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "--tempo 須為 20–300 的整數。")
+
+    audit_report, _ = audit_job(ws)
+    manifest = ws.load_manifest()
+    score_path = ws.resolve_rel(manifest.active_musicxml)
+    assert score_path is not None
+    score_sha = sha256_file(score_path)
+    run_dir = ws.new_run_dir("render")
+
+    if strict and audit_report.quality_issue_count > 0:
+        vrep = VerificationReport(
+            status="needs_review",
+            exit_code=ExitCode.AUDIT_OR_OMR_BLOCKED,
+            score_sha256=score_sha,
+            rhythm_preflight="not_run" if audit_report.needs_rhythm_preflight else "not_needed",
+            error="嚴格模式：仍有未解決的辨識疑點，保留 MusicXML 並停止音訊輸出。",
+        )
+        out_path = write_json_atomic(run_dir / "verification-report.json", vrep)
+        manifest.latest_verification = str(out_path.relative_to(ws.root))
+        manifest.state = "NEEDS_HUMAN_REVIEW"
+        ws.save_manifest(manifest)
+        return vrep, out_path
+
+    # Prepare playback.musicxml with fallback tempo if none present
+    root, ns, _ = read_score_file(score_path)
+    pb_root = copy.deepcopy(root)
+    apply_fallback_tempo(pb_root, ns, fallback_tempo)
+    playback_path = run_dir / "playback.musicxml"
+    playback_path.write_bytes(serialize_score(pb_root, ns))
+
+    ms = MuseScoreAdapter(musescore_exe)
+    rhythm_preflight = "not_needed"
+    midi_path: Path | None = None
+
+    if audit_report.needs_rhythm_preflight:
+        partial_mid = run_dir / "rhythm-check.partial.mid"
+        final_mid = run_dir / "rhythm-check.mid"
+        try:
+            ms.export(
+                playback_path,
+                partial_mid,
+                log_dir=run_dir,
+                label="rhythm-preflight",
+                timeout=timeout,
+                error_code=ExitCode.AUDIT_OR_OMR_BLOCKED,
+            )
+            validate_midi_file(partial_mid)
+            partial_mid.replace(final_mid)
+            rhythm_preflight = "passed"
+            midi_path = final_mid
+        except Score2AudioError as exc:
+            partial_mid.unlink(missing_ok=True)
+            vrep = VerificationReport(
+                status="blocked",
+                exit_code=ExitCode.AUDIT_OR_OMR_BLOCKED,
+                score_sha256=score_sha,
+                rhythm_preflight="blocked",
+                error=f"音訊尚未開始匯出：連音群 MIDI 前置檢查失敗（{exc.message}）。",
+            )
+            out_path = write_json_atomic(run_dir / "verification-report.json", vrep)
+            manifest.latest_verification = str(out_path.relative_to(ws.root))
+            manifest.state = "BLOCKED"
+            ws.save_manifest(manifest)
+            return vrep, out_path
+
+    # Export audio
+    partial_audio = run_dir / f"performance.partial.{fmt}"
+    final_audio = run_dir / f"performance.{fmt}"
+    try:
+        ms.export(
+            playback_path,
+            partial_audio,
+            log_dir=run_dir,
+            label="musescore",
+            timeout=timeout,
+            error_code=ExitCode.RENDER_FAILED,
+        )
+        validate_audio_file(partial_audio, fmt)
+        partial_audio.replace(final_audio)
+    except Score2AudioError as exc:
+        partial_audio.unlink(missing_ok=True)
+        vrep = VerificationReport(
+            status="render_failed",
+            exit_code=ExitCode.RENDER_FAILED,
+            score_sha256=score_sha,
+            rhythm_preflight=rhythm_preflight,  # type: ignore[arg-type]
+            error=exc.message,
+        )
+        out_path = write_json_atomic(run_dir / "verification-report.json", vrep)
+        manifest.latest_verification = str(out_path.relative_to(ws.root))
+        manifest.state = "BLOCKED"
+        ws.save_manifest(manifest)
+        return vrep, out_path
+
+    # Optional FFmpeg volumedetect
+    audio_check: dict | None = None
+    ffmpeg_resolved: str | None = None
+    try:
+        ff = FFmpegAdapter(ffmpeg_exe)
+        ffmpeg_resolved = str(ff.exe)
+        audio_check = ff.check_audible(final_audio)
+    except Score2AudioError as exc:
+        if exc.code == ExitCode.RENDER_FAILED:
+            vrep = VerificationReport(
+                status="render_failed",
+                exit_code=ExitCode.RENDER_FAILED,
+                score_sha256=score_sha,
+                rhythm_preflight=rhythm_preflight,  # type: ignore[arg-type]
+                error=exc.message,
+            )
+            out_path = write_json_atomic(run_dir / "verification-report.json", vrep)
+            manifest.latest_verification = str(out_path.relative_to(ws.root))
+            ws.save_manifest(manifest)
+            return vrep, out_path
+
+    # Export MIDI for playback evidence / oracle if not already exported
+    oracle = read_json_limited(oracle_path) if oracle_path else None
+    midi_check: dict | None = None
+    midi_data: dict | None = None
+    expr_issues: list[dict] = []
+    if midi_path is None and (oracle is not None or reference_audio is not None):
+        cand_mid = run_dir / "performance.mid"
+        try:
+            ms.export(
+                playback_path,
+                cand_mid,
+                log_dir=run_dir,
+                label="midi-export",
+                timeout=timeout,
+                error_code=ExitCode.RENDER_FAILED,
+            )
+            validate_midi_file(cand_mid)
+            midi_path = cand_mid
+        except Score2AudioError:
+            midi_path = None
+
+    if midi_path is not None and midi_path.is_file():
+        midi_data = read_midi(midi_path)
+        midi_check = summarize_midi(midi_data, oracle)
+
+    if oracle is not None:
+        expr_issues = source_expression_issues(score_path, oracle)
+        if (midi_check and midi_check.get("failures")) or expr_issues:
+            vrep = VerificationReport(
+                status="playback_mismatch",
+                exit_code=ExitCode.AUDIT_OR_OMR_BLOCKED,
+                score_sha256=score_sha,
+                rhythm_preflight=rhythm_preflight,  # type: ignore[arg-type]
+                audio_path=str(final_audio.relative_to(ws.root)),
+                midi_path=str(midi_path.relative_to(ws.root)) if midi_path else None,
+                audio_check=audio_check,
+                midi_check=midi_check,
+                expression_source_issues=expr_issues,
+                error="MIDI 播放事件或來源表情規則未通過獨立標準（oracle）。",
+            )
+            out_path = write_json_atomic(run_dir / "verification-report.json", vrep)
+            manifest.latest_verification = str(out_path.relative_to(ws.root))
+            manifest.state = "NEEDS_HUMAN_REVIEW"
+            ws.save_manifest(manifest)
+            return vrep, out_path
+
+    # Optional A2 reference audio comparison + suspect measure reverse lookup
+    audio_comp: dict | None = None
+    suspect_measures: list[int] = []
+    if reference_audio is not None:
+        try:
+            audio_comp = compare_audio_files(reference_audio, final_audio, ffmpeg=ffmpeg_resolved or "ffmpeg")
+            write_json_atomic(run_dir / "audio-compare-a2.json", audio_comp)
+            if midi_data is not None:
+                ranges = extract_suspect_candidate_ranges(audio_comp)
+                suspect_measures = map_seconds_to_measures(score_path, midi_data, ranges)
+        except (Score2AudioError, ValueError, OSError) as exc:
+            audio_comp = {"status": "not_compared", "reason": str(exc)}
+
+    status = "verified_oracle" if oracle is not None else "preview_ready"
+    vrep = VerificationReport(
+        status=status,  # type: ignore[arg-type]
+        exit_code=ExitCode.OK,
+        score_sha256=score_sha,
+        rhythm_preflight=rhythm_preflight,  # type: ignore[arg-type]
+        audio_path=str(final_audio.relative_to(ws.root)),
+        midi_path=str(midi_path.relative_to(ws.root)) if midi_path else None,
+        audio_check=audio_check,
+        midi_check=midi_check,
+        expression_source_issues=expr_issues,
+        audio_comparison=audio_comp,
+        suspect_measures_from_audio=suspect_measures,
+    )
+    out_path = write_json_atomic(run_dir / "verification-report.json", vrep)
+    manifest.latest_verification = str(out_path.relative_to(ws.root))
+    manifest.state = "VERIFIED" if status == "verified_oracle" else "RENDERED"
+    ws.save_manifest(manifest)
+    return vrep, out_path
+
+
+def panel_job(
+    ws: JobWorkspace,
+    *,
+    out_html: Path | None = None,
+    patch_path: Path | None = None,
+    musescore_exe: str | Path | None = None,
+) -> Path:
+    manifest = ws.load_manifest()
+    if not manifest.latest_bundle:
+        bundle, bundle_path, _ = pack_job(ws, musescore_exe=musescore_exe)
+    else:
+        bundle_path = ws.resolve_rel(manifest.latest_bundle)
+        assert bundle_path is not None
+        bundle = IssueBundleV1.model_validate(read_json_limited(bundle_path))
+
+    proposed: ScorePatchV1 | None = None
+    if patch_path is not None and patch_path.is_file():
+        proposed = ScorePatchV1.model_validate(read_json_limited(patch_path))
+
+    dest = out_html or (ws.root / "review-panel.html")
+    return build_offline_panel(
+        bundle=bundle,
+        bundle_dir=bundle_path.parent,
+        out_html=dest,
+        proposed_patch=proposed,
+    )
+
+
+def watch_job(
+    ws: JobWorkspace,
+    *,
+    fmt: str = "mp3",
+    fallback_tempo: int = 88,
+    musescore_exe: str | Path | None = None,
+    ffmpeg_exe: str | Path | None = None,
+    oracle_path: Path | None = None,
+    reference_audio: Path | None = None,
+    min_confidence: float = 0.85,
+    wait_seconds: int = 1800,
+    poll_interval: float = 0.3,
+    settle_seconds: float = 0.5,
+) -> tuple[int, dict]:
+    """Watch job inbox/ for `score-patch.json`, `approved-patch.json`, or `confirmed.musicxml` and auto-resume."""
+    lock_path = ws.root / "watch.lock"
+    try:
+        with lock_path.open("x", encoding="utf-8") as f:
+            f.write(f"Score2Audio v2 watcher active ({utc_now_iso()})\n")
+    except FileExistsError as exc:
+        raise Score2AudioError(
+            ExitCode.IO_ERROR,
+            "這個工作資料夾已有監視程序執行中（若先前異常中止，確認無進程後可移除 watch.lock）。",
+        ) from exc
+
+    seen_patches: set[str] = set()
+    seen_scores: set[str] = set()
+    probes: dict[Path, tuple[int, int, float]] = {}
+    deadline = time.monotonic() + wait_seconds
+    last_result: dict = {"status": "timeout"}
+
+    try:
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            # 1. Check incoming patches
+            for name in ("approved-patch.json", "score-patch.json", "score-tempo-patch.json"):
+                for folder in (ws.inbox_dir, ws.root):
+                    cand = folder / name
+                    if not cand.is_file() or cand.is_symlink():
+                        continue
+                    st = cand.stat()
+                    prev = probes.get(cand)
+                    if prev is None or (prev[0], prev[1]) != (st.st_size, st.st_mtime_ns):
+                        probes[cand] = (st.st_size, st.st_mtime_ns, now)
+                        continue
+                    if now - prev[2] < settle_seconds:
+                        continue
+                    sig = sha256_file(cand)
+                    if sig in seen_patches:
+                        continue
+                    seen_patches.add(sig)
+                    rep, _ = apply_patch_to_job(ws, cand, min_confidence=min_confidence)
+                    if rep.status == "applied":
+                        vrep, _ = render_and_verify_job(
+                            ws,
+                            fmt=fmt,
+                            fallback_tempo=fallback_tempo,
+                            strict=True,
+                            musescore_exe=musescore_exe,
+                            ffmpeg_exe=ffmpeg_exe,
+                            oracle_path=oracle_path,
+                            reference_audio=reference_audio,
+                        )
+                        last_result = vrep.model_dump(mode="json")
+                        write_json_atomic(ws.root / "latest.json", last_result)
+                        if vrep.exit_code == ExitCode.OK:
+                            return ExitCode.OK, last_result
+                    else:
+                        last_result = rep.model_dump(mode="json")
+                        write_json_atomic(ws.root / "latest.json", last_result)
+
+            # 2. Check incoming confirmed.musicxml
+            for folder in (ws.inbox_dir, ws.root):
+                cand = folder / "confirmed.musicxml"
+                if not cand.is_file() or cand.is_symlink():
+                    continue
+                st = cand.stat()
+                prev = probes.get(cand)
+                if prev is None or (prev[0], prev[1]) != (st.st_size, st.st_mtime_ns):
+                    probes[cand] = (st.st_size, st.st_mtime_ns, now)
+                    continue
+                if now - prev[2] < settle_seconds:
+                    continue
+                sig = sha256_file(cand)
+                if sig in seen_scores:
+                    continue
+                seen_scores.add(sig)
+                try:
+                    root, ns, _ = read_score_file(cand)
+                except Score2AudioError:
+                    continue
+                manifest = ws.load_manifest()
+                ws.save_version(manifest, serialize_score(root, ns), label="confirmed")
+                vrep, _ = render_and_verify_job(
+                    ws,
+                    fmt=fmt,
+                    fallback_tempo=fallback_tempo,
+                    strict=True,
+                    musescore_exe=musescore_exe,
+                    ffmpeg_exe=ffmpeg_exe,
+                    oracle_path=oracle_path,
+                    reference_audio=reference_audio,
+                )
+                last_result = vrep.model_dump(mode="json")
+                write_json_atomic(ws.root / "latest.json", last_result)
+                if vrep.exit_code == ExitCode.OK:
+                    return ExitCode.OK, last_result
+
+            time.sleep(poll_interval)
+        return (ExitCode.AUDIT_OR_OMR_BLOCKED if (seen_patches or seen_scores) else ExitCode.MISSING_DEPENDENCY), last_result
+    finally:
+        lock_path.unlink(missing_ok=True)
