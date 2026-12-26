@@ -403,7 +403,8 @@ def run_oneshot(
         payload["report_path"] = str(rep_path)
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
     elif vrep.audio_path:
-        click.echo(str((ws.root / vrep.audio_path).resolve()))
+        audio_abs = ws.resolve_internal(vrep.audio_path)
+        click.echo(str(audio_abs))
     else:
         click.echo(vrep.error or vrep.status, err=True)
     if vrep.exit_code != ExitCode.OK:

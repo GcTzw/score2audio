@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
@@ -36,3 +39,28 @@ jobs:
           assert expected == actual, 'patch-schema.json is out of date; regenerate via score2audio schema patch'
           print('patch-schema.json is up to date')
           "
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install security scanners and isolate project runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install bandit pip-audit
+          python -m venv /tmp/s2a-audit-venv
+          /tmp/s2a-audit-venv/bin/pip install --upgrade pip
+          /tmp/s2a-audit-venv/bin/pip install .
+          /tmp/s2a-audit-venv/bin/pip freeze | grep -E '^[A-Za-z0-9_.-]+==[^ ]+$' | grep -vi '^score2audio==' > /tmp/s2a-reqs.txt
+          cat /tmp/s2a-reqs.txt
+      - name: Run Bandit SAST (medium/high severity)
+        run: bandit -r src -ll
+      - name: Run pip-audit on project runtime dependencies
+        # VEX exception: CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9 affects Pillow.ImageMath (<13.1.0, unreleased).
+        # Score2Audio does not import or call PIL.ImageMath; remove once Pillow 13.1.0 ships on PyPI.
+        run: >-
+          pip-audit -r /tmp/s2a-reqs.txt --no-deps --disable-pip
+          --ignore-vuln CVE-2026-137940 --ignore-vuln GHSA-rr9w-vmjp-9cg9

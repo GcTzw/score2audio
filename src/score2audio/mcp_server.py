@@ -6,10 +6,13 @@ Run via stdio: `score2audio-mcp`
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
+import uuid
 
 from score2audio.config import run_doctor
+from score2audio.errors import ExitCode, Score2AudioError
 from score2audio.pipeline import (
     apply_patch_to_job,
     audit_job,
@@ -19,10 +22,41 @@ from score2audio.pipeline import (
     render_and_verify_job,
     semantics_job,
 )
-from score2audio.workspace import JobWorkspace, write_json_atomic
+from score2audio.workspace import JobWorkspace, _reject_json_constant, write_json_atomic
+
+MAX_MCP_PATCH_BYTES = 2_000_000
 
 
-def create_server():
+def resolve_mcp_path(raw: str, allowed_root: Path | None) -> Path:
+    """Resolve an MCP-supplied path, confining it to `allowed_root` when configured."""
+    if not raw or "\x00" in raw:
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "MCP 路徑為空或包含不合法字元。")
+    resolved = Path(raw).expanduser().resolve()
+    if allowed_root is not None:
+        root_resolved = Path(allowed_root).expanduser().resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise Score2AudioError(
+                ExitCode.INPUT_ERROR,
+                f"MCP 路徑超出允許根目錄（SCORE2AUDIO_MCP_ROOT={root_resolved}）：{raw}",
+            )
+    return resolved
+
+
+def parse_mcp_patch_json(patch_json: str) -> dict:
+    """Validate MCP-supplied JSON patch payload size and structure before writing to disk."""
+    encoded = patch_json.encode("utf-8")
+    if len(encoded) == 0 or len(encoded) > MAX_MCP_PATCH_BYTES:
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "MCP 補丁 JSON 為空或超過 2 MB 上限。")
+    try:
+        parsed = json.loads(patch_json, parse_constant=_reject_json_constant)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise Score2AudioError(ExitCode.INPUT_ERROR, f"無法解析 MCP 補丁 JSON：{exc}") from exc
+    if not isinstance(parsed, dict):
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "MCP 補丁必須為 JSON 物件。")
+    return parsed
+
+
+def create_server(*, allowed_root: Path | None = None):
     try:
         from mcp.server.fastmcp import FastMCP  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -30,7 +64,16 @@ def create_server():
             "MCP server requires optional extra `mcp`. Install with: uv pip install 'score2audio[mcp]'"
         ) from exc
 
+    env_root = os.environ.get("SCORE2AUDIO_MCP_ROOT", "").strip()
+    effective_root = allowed_root or (Path(env_root).expanduser().resolve() if env_root else None)
+
     mcp = FastMCP("score2audio")
+
+    def _p(raw: str) -> Path:
+        return resolve_mcp_path(raw, effective_root)
+
+    def _opt_p(raw: str | None) -> Path | None:
+        return _p(raw) if raw else None
 
     @mcp.tool()
     def score2audio_doctor() -> dict:
@@ -47,10 +90,10 @@ def create_server():
     ) -> dict:
         """Stage 1: Ingest PDF/MusicXML/MXL into an immutable job workspace."""
         _, manifest = ingest_job(
-            Path(input_path),
-            Path(job_dir),
-            source_pdf=Path(source_pdf) if source_pdf else None,
-            reference_path=Path(reference_path) if reference_path else None,
+            _p(input_path),
+            _p(job_dir),
+            source_pdf=_opt_p(source_pdf),
+            reference_path=_opt_p(reference_path),
             alt_omr_engine=alt_omr_engine,
         )
         return manifest.model_dump(mode="json")
@@ -58,7 +101,7 @@ def create_server():
     @mcp.tool()
     def score2audio_audit(job_dir: str) -> dict:
         """Stage 2: Run deterministic notation, rhythm, reference, and dual-engine checks."""
-        report, report_path = audit_job(JobWorkspace(Path(job_dir)))
+        report, report_path = audit_job(JobWorkspace(_p(job_dir)))
         out = report.model_dump(mode="json")
         out["report_path"] = str(report_path)
         return out
@@ -67,7 +110,7 @@ def create_server():
     def score2audio_pack(job_dir: str, extra_suspect_measures: list[int] | None = None) -> dict:
         """Stage 3: Create minimal-disclosure suspect measure crops and XML snippets."""
         bundle, bundle_path, _ = pack_job(
-            JobWorkspace(Path(job_dir)),
+            JobWorkspace(_p(job_dir)),
             extra_suspect_measures=extra_suspect_measures,
         )
         out = bundle.model_dump(mode="json")
@@ -82,15 +125,20 @@ def create_server():
         require_human: bool = False,
     ) -> dict:
         """Stage 4: Validate and atomically apply a score2audio-patch-v1 JSON payload."""
-        ws = JobWorkspace(Path(job_dir))
-        tmp_patch = ws.patches_dir / "mcp-incoming-patch.json"
-        write_json_atomic(tmp_patch, json.loads(patch_json))
-        rep, rep_path = apply_patch_to_job(
-            ws,
-            tmp_patch,
-            min_confidence=min_confidence,
-            require_human=require_human,
-        )
+        ws = JobWorkspace(_p(job_dir))
+        ws.load_manifest()
+        parsed_patch = parse_mcp_patch_json(patch_json)
+        tmp_patch = ws.patches_dir / f"mcp-incoming-{uuid.uuid4().hex[:8]}.json"
+        write_json_atomic(tmp_patch, parsed_patch)
+        try:
+            rep, rep_path = apply_patch_to_job(
+                ws,
+                tmp_patch,
+                min_confidence=min_confidence,
+                require_human=require_human,
+            )
+        finally:
+            tmp_patch.unlink(missing_ok=True)
         out = rep.model_dump(mode="json")
         out["report_path"] = str(rep_path)
         return out
@@ -98,7 +146,7 @@ def create_server():
     @mcp.tool()
     def score2audio_semantics(job_dir: str) -> dict:
         """Stage 5: Return structured tempo, repeat, dynamic, pedal, and lyric-collision summary."""
-        summary, out_path = semantics_job(JobWorkspace(Path(job_dir)))
+        summary, out_path = semantics_job(JobWorkspace(_p(job_dir)))
         out = summary.model_dump(mode="json")
         out["summary_path"] = str(out_path)
         return out
@@ -114,12 +162,12 @@ def create_server():
     ) -> dict:
         """Stage 6: Run MIDI preflight, MuseScore audio render, FFmpeg check, and MIDI/A2 verification."""
         vrep, rep_path = render_and_verify_job(
-            JobWorkspace(Path(job_dir)),
+            JobWorkspace(_p(job_dir)),
             fmt=fmt,
             fallback_tempo=fallback_tempo,
             strict=strict,
-            oracle_path=Path(oracle_path) if oracle_path else None,
-            reference_audio=Path(reference_audio) if reference_audio else None,
+            oracle_path=_opt_p(oracle_path),
+            reference_audio=_opt_p(reference_audio),
         )
         out = vrep.model_dump(mode="json")
         out["report_path"] = str(rep_path)
@@ -129,8 +177,8 @@ def create_server():
     def score2audio_panel(job_dir: str, patch_path: str | None = None) -> dict:
         """Generate standalone offline HTML panel for human side-by-side review."""
         html_path = panel_job(
-            JobWorkspace(Path(job_dir)),
-            patch_path=Path(patch_path) if patch_path else None,
+            JobWorkspace(_p(job_dir)),
+            patch_path=_opt_p(patch_path),
         )
         return {"panel_html": str(html_path)}
 

@@ -9,9 +9,9 @@ description = "Local-first cross-platform sheet music PDF to MusicXML & verified
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "click>=8.1",
-    "pydantic>=2.6",
-    "Pillow>=10.0",
+    "click>=8.3.3",
+    "pydantic>=2.14.2",
+    "Pillow>=13.0.0",
 ]
 
 [project.optional-dependencies]
