@@ -6,6 +6,7 @@ from pathlib import Path
 import platform
 import signal
 import subprocess
+import sys
 
 from score2audio.errors import Score2AudioError
 
@@ -34,9 +35,13 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
 
 
 def build_popen_args(cmd: list[str]) -> list[str] | str:
-    """Handle Windows .bat/.cmd executables safely when paths or args contain spaces."""
-    if platform.system().lower() == "windows" and cmd and Path(cmd[0]).suffix.lower() in (".bat", ".cmd"):
-        return f'cmd.exe /d /s /c "{subprocess.list2cmdline(cmd)}"'
+    """Handle Windows .py and .bat/.cmd executables safely with spaces and Unicode paths."""
+    if platform.system().lower() == "windows" and cmd:
+        suffix = Path(cmd[0]).suffix.lower()
+        if suffix == ".py":
+            return [sys.executable, "-X", "utf8", *cmd]
+        if suffix in (".bat", ".cmd"):
+            return f'cmd.exe /d /s /c "{subprocess.list2cmdline(cmd)}"'
     return cmd
 
 

@@ -50,15 +50,9 @@ def _write_exec(d: Path, name: str, body: str) -> Path:
         p.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
         p.chmod(0o755)
         return p
-    safe_stem = name.replace(" ", "_")
-    py_file = d / f"{safe_stem}_impl.py"
+    py_file = d / f"{name}.py"
     py_file.write_text(body, encoding="utf-8")
-    cmd_file = d / f"{name}.cmd"
-    cmd_file.write_text(
-        f'@echo off\r\nchcp 65001 >nul\r\n"{sys.executable}" -X utf8 "{py_file}" %*\r\n',
-        encoding="utf-8",
-    )
-    return cmd_file
+    return py_file
 
 
 def make_fake_engines(d: Path) -> tuple[Path, Path]:
