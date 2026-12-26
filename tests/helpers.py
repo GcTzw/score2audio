@@ -37,32 +37,35 @@ else:
     out.write_bytes(bytes([255, 251, 144, 100]) + bytes(400))
 """
 
+_FFMPEG_BODY = """import sys
+sys.stderr.write("Duration: 00:00:04.20, start: 0.000000\\nmax_volume: -6.5 dB\\n")
+sys.exit(0)
+"""
 
-def make_fake_engines(d: Path) -> tuple[Path, Path]:
-    """Create cross-platform fake OMR and MuseScore executables (POSIX shebang or Windows .cmd)."""
+
+def _write_exec(d: Path, name: str, body: str) -> Path:
     is_win = platform.system().lower() == "windows"
     if not is_win:
-        omr = d / "fake omr"
-        synth = d / "fake synth"
-        omr.write_text(f"#!{sys.executable}\n{_OMR_BODY}", encoding="utf-8")
-        synth.write_text(f"#!{sys.executable}\n{_SYNTH_BODY}", encoding="utf-8")
-        omr.chmod(0o755)
-        synth.chmod(0o755)
-        return omr, synth
-
-    omr_py = d / "fake_omr_impl.py"
-    synth_py = d / "fake_synth_impl.py"
-    omr_py.write_text(_OMR_BODY, encoding="utf-8")
-    synth_py.write_text(_SYNTH_BODY, encoding="utf-8")
-
-    omr_cmd = d / "fake omr.cmd"
-    synth_cmd = d / "fake synth.cmd"
-    omr_cmd.write_text(
-        f'@echo off\r\nchcp 65001 >nul\r\n"{sys.executable}" -X utf8 "{omr_py}" %*\r\n',
+        p = d / name
+        p.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+        p.chmod(0o755)
+        return p
+    safe_stem = name.replace(" ", "_")
+    py_file = d / f"{safe_stem}_impl.py"
+    py_file.write_text(body, encoding="utf-8")
+    cmd_file = d / f"{name}.cmd"
+    cmd_file.write_text(
+        f'@echo off\r\nchcp 65001 >nul\r\n"{sys.executable}" -X utf8 "{py_file}" %*\r\n',
         encoding="utf-8",
     )
-    synth_cmd.write_text(
-        f'@echo off\r\nchcp 65001 >nul\r\n"{sys.executable}" -X utf8 "{synth_py}" %*\r\n',
-        encoding="utf-8",
-    )
-    return omr_cmd, synth_cmd
+    return cmd_file
+
+
+def make_fake_engines(d: Path) -> tuple[Path, Path]:
+    """Create cross-platform fake OMR and MuseScore executables."""
+    return _write_exec(d, "fake omr", _OMR_BODY), _write_exec(d, "fake synth", _SYNTH_BODY)
+
+
+def make_fake_ffmpeg(d: Path) -> Path:
+    """Create a cross-platform fake FFmpeg executable returning valid volumedetect output."""
+    return _write_exec(d, "fake ffmpeg", _FFMPEG_BODY)

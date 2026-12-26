@@ -26,7 +26,7 @@ from score2audio.pipeline import (
     watch_job,
 )
 from score2audio.workspace import JobWorkspace, sha256_file
-from tests.helpers import make_fake_engines
+from tests.helpers import make_fake_engines, make_fake_ffmpeg
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -41,6 +41,7 @@ class TestPipelineSmokeAndHybridFlow(unittest.TestCase):
             pdf = d / "完整 樂曲.pdf"
             pdf.write_bytes(b"%PDF-1.4\nsynthetic input used only by fake OMR\n")
             omr, synth = make_fake_engines(d)
+            ff = make_fake_ffmpeg(d)
             count = 0
 
             def run_check(
@@ -74,6 +75,8 @@ class TestPipelineSmokeAndHybridFlow(unittest.TestCase):
                         str(omr),
                         "--musescore",
                         str(synth),
+                        "--ffmpeg",
+                        str(ff),
                         *extra,
                     ],
                     env=env,
@@ -197,6 +200,7 @@ class TestPipelineSmokeAndHybridFlow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             _, synth = make_fake_engines(d)
+            ff = make_fake_ffmpeg(d)
             job_dir = d / "hybrid-job"
 
             # Stage 1: Ingest
@@ -268,6 +272,7 @@ class TestPipelineSmokeAndHybridFlow(unittest.TestCase):
                     ws,
                     fmt="mp3",
                     musescore_exe=synth,
+                    ffmpeg_exe=ff,
                     wait_seconds=15,
                     poll_interval=0.1,
                     settle_seconds=0.15,

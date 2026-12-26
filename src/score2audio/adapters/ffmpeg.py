@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 
+from score2audio.adapters.base import build_popen_args
 from score2audio.config import locate_tool
 from score2audio.errors import ExitCode, Score2AudioError
 
@@ -16,20 +17,21 @@ class FFmpegAdapter:
         self.exe = exe
 
     def check_audible(self, audio_path: Path, *, timeout: int = 120) -> dict:
+        cmd = [
+            str(self.exe),
+            "-nostdin",
+            "-v",
+            "info",
+            "-i",
+            str(audio_path),
+            "-af",
+            "volumedetect",
+            "-f",
+            "null",
+            "-",
+        ]
         proc = subprocess.run(
-            [
-                str(self.exe),
-                "-nostdin",
-                "-v",
-                "info",
-                "-i",
-                str(audio_path),
-                "-af",
-                "volumedetect",
-                "-f",
-                "null",
-                "-",
-            ],
+            build_popen_args(cmd),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             encoding="utf-8",

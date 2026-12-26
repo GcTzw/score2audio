@@ -91,12 +91,12 @@ def _run_check(name: str, fn) -> SelfTestCheck:
             elapsed_sec=round(time.monotonic() - t0, 3),
             detail=detail,
         )
-    except (Score2AudioError, OSError, ValueError, AssertionError) as exc:
+    except Exception as exc:
         return SelfTestCheck(
             name=name,
             status="failed",
             elapsed_sec=round(time.monotonic() - t0, 3),
-            detail=str(exc),
+            detail=f"{type(exc).__name__}: {exc}",
         )
 
 

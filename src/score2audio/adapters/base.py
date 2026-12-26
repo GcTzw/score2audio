@@ -33,6 +33,13 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
             pass
 
 
+def build_popen_args(cmd: list[str]) -> list[str] | str:
+    """Handle Windows .bat/.cmd executables safely when paths or args contain spaces."""
+    if platform.system().lower() == "windows" and cmd and Path(cmd[0]).suffix.lower() in (".bat", ".cmd"):
+        return f'cmd.exe /d /s /c "{subprocess.list2cmdline(cmd)}"'
+    return cmd
+
+
 def run_external_tool(
     cmd: list[str],
     *,
@@ -56,17 +63,11 @@ def run_external_tool(
         "stdin": subprocess.DEVNULL,
         "env": env,
     }
-    is_win = platform.system().lower() == "windows"
-    if not is_win:
+    if platform.system().lower() != "windows":
         kwargs["start_new_session"] = True
-        popen_args: list[str] | str = cmd
     else:
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        if cmd and Path(cmd[0]).suffix.lower() in (".bat", ".cmd"):
-            # Use cmd.exe /d /s /c "..." so spaces in both executable and arguments are preserved.
-            popen_args = f'cmd.exe /d /s /c "{subprocess.list2cmdline(cmd)}"'
-        else:
-            popen_args = cmd
+    popen_args = build_popen_args(cmd)
 
     with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
         try:
