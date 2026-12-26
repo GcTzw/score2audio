@@ -45,6 +45,7 @@ venv/
 !playback-review/example-tempo/*.musicxml
 !playback-review/example-tempo/*.json
 !playback-review/example-tempo/Demo.html
+!.agents/environment.json
 **/score2audio-output/
 **/run-*/
 **/reports/
