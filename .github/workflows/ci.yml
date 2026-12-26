@@ -59,4 +59,8 @@ jobs:
       - name: Run Bandit SAST (medium/high severity)
         run: bandit -r src -ll
       - name: Run pip-audit on project runtime dependencies
-        run: pip-audit -r /tmp/s2a-reqs.txt --no-deps --disable-pip
+        # VEX exception: CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9 affects Pillow.ImageMath (<13.1.0, unreleased).
+        # Score2Audio does not import or call PIL.ImageMath; remove once Pillow 13.1.0 ships on PyPI.
+        run: >-
+          pip-audit -r /tmp/s2a-reqs.txt --no-deps --disable-pip
+          --ignore-vuln CVE-2026-137940 --ignore-vuln GHSA-rr9w-vmjp-9cg9

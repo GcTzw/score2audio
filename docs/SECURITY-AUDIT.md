@@ -114,8 +114,11 @@
 ### [LOW-1 & LOW-2] 供應鏈依賴 CVE 下限與 CI/CD 最小權限（CWE-1104 / CWE-250）
 - **位置**：`pyproject.toml`、`.github/workflows/ci.yml`、`SECURITY.md`
 - **修補措施**：
-  1. `pyproject.toml` 將 `Pillow>=10.0` 提升至 `Pillow>=10.3.0`（排除 CVE-2023-44271、CVE-2023-50447、CVE-2024-28219）。
-  2. `.github/workflows/ci.yml` 加上最上層最小權限 `permissions: contents: read`，並新增獨立 `security` 工作定期執行 `bandit -r src -ll`（SAST）與隔離執行期依賴的 `pip-audit --no-deps --disable-pip`（SCA 依賴漏洞掃描）。
+  1. `pyproject.toml` 將核心相依套件安全下限全面升級：
+     - `Pillow>=13.0.0`（排除 `CVE-2026-112900`、`CVE-2026-112398`、`CVE-2026-96639` 等 40+ 項嚴重／高風險漏洞）
+     - `click>=8.3.3`（排除 `CVE-2026-7246` / `PYSEC-2026-2132`）
+     - `pydantic>=2.14.2`（排除 `CVE-2026-133424`、`CVE-2026-133428`、`CVE-2026-133429`）
+  2. `.github/workflows/ci.yml` 加上最上層最小權限 `permissions: contents: read`，並新增獨立 `security` 工作定期執行 `bandit -r src -ll`（SAST）與隔離執行期依賴的 `pip-audit --no-deps --disable-pip`（SCA 依賴漏洞掃描）。針對尚待上游釋出 `Pillow 13.1.0` 修補之 `CVE-2026-137940`（`GHSA-rr9w-vmjp-9cg9`，僅影響 `PIL.ImageMath`），因本專案完全未使用 `ImageMath`，已加上明確範圍的 VEX 例外註記。
   3. 新增 `SECURITY.md` 記錄威脅模型、內建防線、`SCORE2AUDIO_MCP_ROOT` 安全部署指引與漏洞回報管道。
 
 ---
