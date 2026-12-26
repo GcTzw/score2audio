@@ -35,9 +35,11 @@ build/
 !tests/fixtures/**/*.musicxml
 !tests/fixtures/**/*.json
 !tests/fixtures/**/*.html
+!src/score2audio/ui/gui_assets/**/*.html
 !skills/**/*.json
 !.agents/environment.json
 **/score2audio-output/
+**/score2audio-gui-jobs/
 **/run-*/
 **/reports/
 **/input/

@@ -506,5 +506,65 @@ class TestModelsPatchAndMcpSecurity(unittest.TestCase):
                 parse_mcp_patch_json("{" + (" " * 2_000_005) + "}")
 
 
+class TestDosAndSupplyChainSecurity(unittest.TestCase):
+    def test_packer_open_image_safe_blocks_pixel_bomb(self) -> None:
+        from PIL import Image
+        from score2audio.bundle.packer import _open_image_safe
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "tiny.png"
+            Image.new("RGB", (10, 10), "white").save(p, format="PNG")
+            with _open_image_safe(p) as im:
+                self.assertEqual(im.size, (10, 10))
+
+            with patch("score2audio.bundle.packer.MAX_IMAGE_PIXELS", 50):
+                with self.assertRaises((ValueError, Image.DecompressionBombError)):
+                    _open_image_safe(p)
+
+    def test_vector_ref_rejects_pdf_exceeding_max_pages(self) -> None:
+        from score2audio.audit.vector_ref import extract_vector_reference
+
+        class _FakePdf:
+            pages = [object()] * 105
+            metadata: dict = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakePdfPlumber:
+            @staticmethod
+            def open(_path):
+                return _FakePdf()
+
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "huge.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+            with patch("score2audio.audit.vector_ref._require_pdfplumber", return_value=_FakePdfPlumber):
+                with self.assertRaises(Score2AudioError) as ctx:
+                    extract_vector_reference(pdf)
+                self.assertEqual(ctx.exception.code, ExitCode.INPUT_ERROR)
+
+    def test_github_workflows_pin_actions_to_full_commit_sha(self) -> None:
+        workflows_dir = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        self.assertTrue(workflows_dir.is_dir())
+        uses_re = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
+        sha_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+        found = 0
+        for wf in sorted(workflows_dir.glob("*.yml")):
+            for line in wf.read_text(encoding="utf-8").splitlines():
+                m = uses_re.match(line)
+                if m:
+                    found += 1
+                    self.assertRegex(
+                        m.group(1),
+                        sha_re,
+                        f"Unpinned GitHub Action in {wf.name}: {m.group(1)}",
+                    )
+        self.assertGreaterEqual(found, 4)
+
+
 if __name__ == "__main__":
     unittest.main()

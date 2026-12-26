@@ -28,6 +28,27 @@ uv pip install -e ".[alt-omr-homr]"   # 或 .[alt-omr-oemer]
 
 # 檢查跨平台環境與外部引擎路徑
 score2audio doctor
+
+# 啟動本機友善圖形介面（僅綁定 127.0.0.1，自動開啟瀏覽器）
+score2audio gui
+```
+
+## 本機圖形介面（Studio GUI）
+
+不想操作命令列時，可直接執行 `score2audio gui`（或 `score2audio-gui`），會在本機 `127.0.0.1` 啟動零外部網路請求的圖形工作站並自動開啟預設瀏覽器：
+
+- **拖放匯入**：直接拖放 PDF / MusicXML / MXL 並自動執行 OMR 與確定性稽核。
+- **並排裁圖檢視**：一鍵產生原譜與 MuseScore 雙邊裁圖（點擊可放大）、下載不含原譜的 `ai-review-pack.zip` 或開啟獨立離線審核頁。
+- **補丁套用與語意檢查**：貼上或上傳 `score-patch.json` 並即時檢視把關結果與演奏語意摘要。
+- **即時渲染與內建試聽**：一鍵輸出 MP3 / WAV，驗證通過後直接在頁面內建播放器試聽與下載。
+- **環境診斷與一鍵自測**：頂部即時顯示 Audiveris / MuseScore 4 / FFmpeg 狀態，可一鍵執行 `doctor` 與 `selftest`。
+
+```bash
+# 預設綁定 127.0.0.1:8765，工作檔存於 ./score2audio-gui-jobs
+score2audio gui
+
+# 自訂連接埠或工作資料夾
+score2audio gui --port 8765 --workspace "D:\Scores\jobs"
 ```
 
 ## 常用指令（工具 × AI 混合閉環）

@@ -41,6 +41,7 @@ dev = [
 
 [project.scripts]
 score2audio = "score2audio.cli:main"
+score2audio-gui = "score2audio.ui.gui_server:main"
 score2audio-mcp = "score2audio.mcp_server:main"
 
 [tool.hatch.build.targets.wheel]

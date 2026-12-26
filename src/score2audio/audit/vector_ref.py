@@ -10,6 +10,7 @@ import statistics
 
 from score2audio.errors import ExitCode, Score2AudioError
 from score2audio.workspace import sha256_file
+from score2audio.xml_score import MAX_PDF_PAGES
 
 # Standard SMuFL codepoints (Bravura, Leland, Petaluma, Finale Maestro, etc.)
 SMUFL_NOTEHEADS = frozenset(chr(x) for x in (0xE0A2, 0xE0A3, 0xE0A4))
@@ -222,6 +223,11 @@ def extract_vector_reference(pdf_path: Path) -> dict:
     pdfplumber = _require_pdfplumber()
     digest = sha256_file(pdf_path)
     with pdfplumber.open(pdf_path) as pdf:
+        if len(pdf.pages) > MAX_PDF_PAGES:
+            raise Score2AudioError(
+                ExitCode.INPUT_ERROR,
+                f"PDF 頁數（{len(pdf.pages)} 頁）超過安全上限（{MAX_PDF_PAGES} 頁）。",
+            )
         creator = str(pdf.metadata.get("Creator", ""))
         if creator.startswith("MuseScore Version: 3.4."):
             pages = _extract_musescore_legacy(pdf, "ms3")
