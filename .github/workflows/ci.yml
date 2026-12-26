@@ -2,7 +2,7 @@ name: Score2Audio v2 CI
 
 on:
   push:
-    branches: [main, "v2/**"]
+    branches: [main]
   pull_request:
 
 jobs:

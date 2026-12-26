@@ -424,6 +424,13 @@ def schema(kind: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     try:
         cli.main(args=argv, standalone_mode=False)
         return ExitCode.OK

@@ -48,7 +48,7 @@ packages = ["src/score2audio"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 markers = [
     "real_engines: tests requiring real MuseScore 4 / FFmpeg / Audiveris binaries",
 ]

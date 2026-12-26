@@ -56,14 +56,21 @@ def run_external_tool(
         "stdin": subprocess.DEVNULL,
         "env": env,
     }
-    if platform.system().lower() != "windows":
+    is_win = platform.system().lower() == "windows"
+    if not is_win:
         kwargs["start_new_session"] = True
+        popen_args: list[str] | str = cmd
     else:
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if cmd and Path(cmd[0]).suffix.lower() in (".bat", ".cmd"):
+            # Use cmd.exe /d /s /c "..." so spaces in both executable and arguments are preserved.
+            popen_args = f'cmd.exe /d /s /c "{subprocess.list2cmdline(cmd)}"'
+        else:
+            popen_args = cmd
 
     with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
         try:
-            proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f, **kwargs)
+            proc = subprocess.Popen(popen_args, stdout=out_f, stderr=err_f, **kwargs)
         except OSError as exc:
             raise Score2AudioError(error_code, f"無法啟動 {label}：{exc}") from exc
 

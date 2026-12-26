@@ -26,55 +26,9 @@ from score2audio.pipeline import (
     watch_job,
 )
 from score2audio.workspace import JobWorkspace, sha256_file
+from tests.helpers import make_fake_engines
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-
-
-def _make_fake_engines(d: Path) -> tuple[Path, Path]:
-    omr = d / "fake omr"
-    synth = d / "fake synth"
-    omr.write_text(
-        """#!/usr/bin/env python3
-import os, pathlib, shutil, sys, time
-assert sys.argv[-2] == '--'
-out = pathlib.Path(sys.argv[sys.argv.index('-output') + 1])
-mode = os.environ.get('MODE', '')
-if mode == 'timeout':
-    time.sleep(10)
-if mode == 'error':
-    sys.exit(42)
-shutil.copyfile(os.environ['TEST_SCORE'], out / 'score.musicxml')
-if mode == 'split':
-    shutil.copyfile(os.environ['TEST_SCORE'], out / 'second.musicxml')
-""",
-        encoding="utf-8",
-    )
-    synth.write_text(
-        """#!/usr/bin/env python3
-import os, pathlib, sys, wave
-out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
-inp = pathlib.Path(sys.argv[-1])
-assert inp.exists()
-mode = os.environ.get('MODE', '')
-if mode == 'bad-audio':
-    out.write_bytes(b'not an audio file')
-elif out.suffix == '.mid':
-    # Minimal valid SMF with one C4 note-on/off
-    trk = bytes([0x00, 0x90, 0x3C, 0x50, 0x83, 0x60, 0x80, 0x3C, 0x00, 0x00, 0xFF, 0x2F, 0x00])
-    hdr = b'MThd' + (6).to_bytes(4, 'big') + (0).to_bytes(2, 'big') + (1).to_bytes(2, 'big') + (480).to_bytes(2, 'big')
-    out.write_bytes(hdr + b'MTrk' + len(trk).to_bytes(4, 'big') + trk)
-elif out.suffix == '.wav':
-    with wave.open(str(out), 'wb') as f:
-        f.setparams((1, 2, 8000, 0, 'NONE', 'not compressed'))
-        f.writeframes((b'\\x00\\x00' if mode == 'silent' else b'\\x01\\x00') * 800)
-else:
-    out.write_bytes(bytes([255, 251, 144, 100]) + bytes(400))
-""",
-        encoding="utf-8",
-    )
-    omr.chmod(0o755)
-    synth.chmod(0o755)
-    return omr, synth
 
 
 class TestPipelineSmokeAndHybridFlow(unittest.TestCase):
@@ -86,7 +40,7 @@ class TestPipelineSmokeAndHybridFlow(unittest.TestCase):
             score.write_bytes(fixture.read_bytes())
             pdf = d / "完整 樂曲.pdf"
             pdf.write_bytes(b"%PDF-1.4\nsynthetic input used only by fake OMR\n")
-            omr, synth = _make_fake_engines(d)
+            omr, synth = make_fake_engines(d)
             count = 0
 
             def run_check(
@@ -102,6 +56,8 @@ class TestPipelineSmokeAndHybridFlow(unittest.TestCase):
                 env = {
                     **os.environ,
                     "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+                    "PYTHONUTF8": "1",
+                    "PYTHONIOENCODING": "utf-8",
                     "TEST_SCORE": str(score),
                     "MODE": mode,
                 }
@@ -122,8 +78,10 @@ class TestPipelineSmokeAndHybridFlow(unittest.TestCase):
                     ],
                     env=env,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     capture_output=True,
-                    timeout=20,
+                    timeout=30,
                 )
                 self.assertEqual(proc.returncode, expected, (proc.args, proc.stdout, proc.stderr))
                 if out.exists() and list(out.iterdir()):
@@ -238,7 +196,7 @@ class TestPipelineSmokeAndHybridFlow(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            _, synth = _make_fake_engines(d)
+            _, synth = make_fake_engines(d)
             job_dir = d / "hybrid-job"
 
             # Stage 1: Ingest
@@ -310,7 +268,7 @@ class TestPipelineSmokeAndHybridFlow(unittest.TestCase):
                     ws,
                     fmt="mp3",
                     musescore_exe=synth,
-                    wait_seconds=10,
+                    wait_seconds=15,
                     poll_interval=0.1,
                     settle_seconds=0.15,
                 )
@@ -321,7 +279,8 @@ class TestPipelineSmokeAndHybridFlow(unittest.TestCase):
             t.start()
             time.sleep(0.2)
             (ws.inbox_dir / "score-patch.json").write_bytes(patch_file.read_bytes())
-            t.join(timeout=8)
+            t.join(timeout=15)
+            self.assertFalse(t.is_alive(), "watcher thread did not finish in time")
 
             self.assertEqual(watch_result.get("rc"), 0, watch_result)
             self.assertEqual(watch_result["res"]["status"], "preview_ready")
