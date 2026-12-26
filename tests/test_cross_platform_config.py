@@ -12,14 +12,14 @@ from score2audio.errors import ExitCode, Score2AudioError
 
 class TestCrossPlatformConfig(unittest.TestCase):
     def test_macos_candidates_include_app_bundles_and_homebrew(self) -> None:
-        ms = [str(p) for p in os_default_candidates("musescore", os_name="Darwin")]
+        ms = [p.as_posix() for p in os_default_candidates("musescore", os_name="Darwin")]
         self.assertTrue(any("MuseScore 4.app/Contents/MacOS/mscore" in p for p in ms))
-        aud = [str(p) for p in os_default_candidates("audiveris", os_name="Darwin")]
+        aud = [p.as_posix() for p in os_default_candidates("audiveris", os_name="Darwin")]
         self.assertTrue(any("Audiveris.app/Contents/MacOS/Audiveris" in p for p in aud))
-        ff = [str(p) for p in os_default_candidates("ffmpeg", os_name="Darwin")]
+        ff = [p.as_posix() for p in os_default_candidates("ffmpeg", os_name="Darwin")]
         self.assertIn("/opt/homebrew/bin/ffmpeg", ff)
         self.assertIn("brew install", install_hint("ffmpeg", os_name="Darwin"))
-        self.assertIn("Application Support", str(default_config_path("Darwin")))
+        self.assertIn("Application Support", default_config_path("Darwin").as_posix())
 
     def test_windows_candidates_include_exe_paths_and_winget_hints(self) -> None:
         ms = [str(p) for p in os_default_candidates("musescore", os_name="Windows")]

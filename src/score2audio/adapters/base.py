@@ -6,6 +6,7 @@ from pathlib import Path
 import platform
 import signal
 import subprocess
+import sys
 
 from score2audio.errors import Score2AudioError
 
@@ -31,6 +32,17 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
             proc.kill()
         except OSError:
             pass
+
+
+def build_popen_args(cmd: list[str]) -> list[str] | str:
+    """Handle Windows .py and .bat/.cmd executables safely with spaces and Unicode paths."""
+    if platform.system().lower() == "windows" and cmd:
+        suffix = Path(cmd[0]).suffix.lower()
+        if suffix == ".py":
+            return [sys.executable, "-X", "utf8", *cmd]
+        if suffix in (".bat", ".cmd"):
+            return f'cmd.exe /d /s /c "{subprocess.list2cmdline(cmd)}"'
+    return cmd
 
 
 def run_external_tool(
@@ -60,10 +72,11 @@ def run_external_tool(
         kwargs["start_new_session"] = True
     else:
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    popen_args = build_popen_args(cmd)
 
     with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
         try:
-            proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f, **kwargs)
+            proc = subprocess.Popen(popen_args, stdout=out_f, stderr=err_f, **kwargs)
         except OSError as exc:
             raise Score2AudioError(error_code, f"無法啟動 {label}：{exc}") from exc
 

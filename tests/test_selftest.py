@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from score2audio.selftest import run_selftest
-from tests.test_pipeline_smoke_and_bundle import _make_fake_engines
+from tests.helpers import make_fake_engines, make_fake_ffmpeg
 
 
 class TestSelfTest(unittest.TestCase):
@@ -25,7 +25,8 @@ class TestSelfTest(unittest.TestCase):
         fixtures = Path(__file__).resolve().parent / "fixtures"
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            omr, synth = _make_fake_engines(d)
+            omr, synth = make_fake_engines(d)
+            ff = make_fake_ffmpeg(d)
             import os
 
             old_score = os.environ.get("TEST_SCORE")
@@ -34,6 +35,7 @@ class TestSelfTest(unittest.TestCase):
                 rep = run_selftest(
                     fixtures_dir=fixtures,
                     musescore_exe=synth,
+                    ffmpeg_exe=ff,
                     audiveris_exe=omr,
                     include_omr=True,
                 )

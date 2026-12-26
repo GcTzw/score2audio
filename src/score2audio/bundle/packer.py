@@ -228,38 +228,41 @@ def _render_musescore_crops(
         if not pngs or pngs.keys() != svgs.keys():
             return {}
         geoms: dict[int, tuple[float, float]] = {}
-        for p_idx, svg_path in svgs.items():
-            root = ET.parse(svg_path).getroot()
-            _, _, w, h = map(float, (root.attrib.get("viewBox") or "0 0 0 0").split())
-            if w <= 0 or h <= 0:
+        try:
+            for p_idx, svg_path in svgs.items():
+                root = ET.parse(svg_path).getroot()
+                _, _, w, h = map(float, (root.attrib.get("viewBox") or "0 0 0 0").split())
+                if w <= 0 or h <= 0:
+                    return {}
+                with Image.open(pngs[p_idx]) as im:
+                    geoms[p_idx] = (im.width / w, im.height / h)
+
+            mpos_path = tmp / "engraved.mpos"
+            if not mpos_path.is_file():
                 return {}
-            with Image.open(pngs[p_idx]) as im:
-                geoms[p_idx] = (im.width / w, im.height / h)
+            elements = ET.parse(mpos_path).findall("elements/element")
+            if len(elements) != measure_count:
+                return {}
 
-        mpos_path = tmp / "engraved.mpos"
-        if not mpos_path.is_file():
+            for ord_num in sorted(ordinals):
+                if not 1 <= ord_num <= len(elements):
+                    continue
+                el = elements[ord_num - 1]
+                p_idx = int(el.attrib["page"])
+                sx, sy = geoms[p_idx]
+                x, y, w, h = (float(el.attrib[k]) * 100.0 / CROP_DPI for k in ("x", "y", "sx", "sy"))
+                box = CropBox(p_idx, x * sx, y * sy, (x + w) * sx, (y + h) * sy)
+                dest = crops_dir / f"m{ord_num:04d}-rendered.png"
+                with Image.open(pngs[p_idx]) as im:
+                    _save_framed_crop(
+                        im,
+                        (box.x0 - 64, box.y0 - 67, box.x1 + 53, box.y1 + 56),
+                        (box.x0, box.y0 - 42, box.x1, box.y1 + 33),
+                        dest,
+                    )
+                rendered[ord_num] = dest
+        except Exception:
             return {}
-        elements = ET.parse(mpos_path).findall("elements/element")
-        if len(elements) != measure_count:
-            return {}
-
-        for ord_num in sorted(ordinals):
-            if not 1 <= ord_num <= len(elements):
-                continue
-            el = elements[ord_num - 1]
-            p_idx = int(el.attrib["page"])
-            sx, sy = geoms[p_idx]
-            x, y, w, h = (float(el.attrib[k]) * 100.0 / CROP_DPI for k in ("x", "y", "sx", "sy"))
-            box = CropBox(p_idx, x * sx, y * sy, (x + w) * sx, (y + h) * sy)
-            dest = crops_dir / f"m{ord_num:04d}-rendered.png"
-            with Image.open(pngs[p_idx]) as im:
-                _save_framed_crop(
-                    im,
-                    (box.x0 - 64, box.y0 - 67, box.x1 + 53, box.y1 + 56),
-                    (box.x0, box.y0 - 42, box.x1, box.y1 + 33),
-                    dest,
-                )
-            rendered[ord_num] = dest
     return rendered
 
 
@@ -342,14 +345,14 @@ def build_issue_bundle(
                 if not dest.exists():
                     created = _render_source_crop(pdf_path, source_boxes[m_ord - 1], dest)
                     if created:
-                        src_crop_rel = str(created.relative_to(out_dir))
+                        src_crop_rel = created.relative_to(out_dir).as_posix()
                 else:
-                    src_crop_rel = str(dest.relative_to(out_dir))
+                    src_crop_rel = dest.relative_to(out_dir).as_posix()
             else:
                 crop_note = "未取得向量小節幾何或缺少 pdfplumber/pypdfium2；請以 MusicXML 片段與原譜紙本/PDF 對照。"
 
             if m_ord in rendered_crops:
-                ren_crop_rel = str(rendered_crops[m_ord].relative_to(out_dir))
+                ren_crop_rel = rendered_crops[m_ord].relative_to(out_dir).as_posix()
 
         crop_status = "ok" if (src_crop_rel or ren_crop_rel) else "unavailable"
         items.append(
