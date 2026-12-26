@@ -54,7 +54,7 @@ jobs:
           python -m venv /tmp/s2a-audit-venv
           /tmp/s2a-audit-venv/bin/pip install --upgrade pip
           /tmp/s2a-audit-venv/bin/pip install .
-          /tmp/s2a-audit-venv/bin/pip freeze | grep -v '^score2audio==' > /tmp/s2a-reqs.txt
+          /tmp/s2a-audit-venv/bin/pip freeze | grep -E '^[A-Za-z0-9_.-]+==[^ ]+$' | grep -vi '^score2audio==' > /tmp/s2a-reqs.txt
           cat /tmp/s2a-reqs.txt
       - name: Run Bandit SAST (medium/high severity)
         run: bandit -r src -ll
