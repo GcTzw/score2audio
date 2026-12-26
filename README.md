@@ -56,6 +56,18 @@ score2audio panel "./job-01" --patch "./patch.json"
 score2audio watch "./job-01"
 ```
 
+## 實機環境驗證（Windows / macOS）
+
+安裝完外部引擎（MuseScore 4、FFmpeg，轉 PDF 另裝 Audiveris）與 Python 套件後，直接執行單一自檢指令，自動驗證中文空白路徑渲染、FFmpeg 音量解碼、連音群 MIDI 前置、MIDI Oracle v2 與雙邊裁圖面板：
+
+```bash
+# 檢查外部引擎路徑與 Python 選配套件
+score2audio doctor
+
+# 執行實機端到端自檢並輸出報告（若也要測 Audiveris 轉 PDF 請加上 --include-omr）
+score2audio selftest --out selftest-report.json
+```
+
 ## 測試
 
 ```bash
