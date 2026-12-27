@@ -349,6 +349,10 @@ class VerificationReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: Literal["score2audio-verification-v2"] = "score2audio-verification-v2"
+    evidence_level: Literal[
+        "preview_ready", "structure_verified", "cross_checked", "verified_oracle", "human_verified"
+    ] | None = None
+    oracle_provenance: dict[str, Any] | None = None
     status: Literal[
         "verified_oracle",
         "preview_ready",

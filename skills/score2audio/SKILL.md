@@ -80,7 +80,7 @@ Inspect the structured semantics summary:
 score2audio render "<job_dir>" --format mp3 --strict --json
 ```
 - `--strict` blocks on `blocker`-severity issues by default (`--fail-on blocker`); pass `--fail-on warning` to also gate on warnings, or `--no-strict` to produce a diagnostic preview while preserving all audit findings.
-- Pass `--oracle "<oracle.json>"` only when an independent hand-authored playback oracle exists.
+- Pass `--oracle "<oracle.json>"` only for an independently authored complete reference. See [Oracle builder](../../docs/oracle-builder.md) in the repository. Use `oracle prepare` on the source PDF and give a fresh reader only the original and blank source pack. Never derive the reference from candidate XML, patches, renders, MIDI, or comparison results. Import and audit the reading before compiling it. For partial references use `oracle compare --measure` and report the selected scope only.
 - Pass `--reference-audio "<local_recording>"` only when the user supplies a licensed local audio file.
 - If `rhythm_preflight == "blocked"`, inspect the MuseScore preflight log and affected tuplet measures (`TUPLET_SCOPE_REVIEW`), pack crops, and either propose a targeted tuplet patch or hand off to the user.
 - If `status == "playback_mismatch"` with `midi.playback_coverage`, `midi.playback_overlength`, or `midi.note_coverage`, inspect `midi_check.coverage` and `midi_check.failures`: fix spurious endings/repeats, multi-voice overflows, or silent voices and re-render.

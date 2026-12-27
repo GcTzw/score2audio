@@ -269,6 +269,10 @@ score2audio watch "D:\Scores\job-01"
 
 ---
 
+## 建立獨立逐音基準
+
+使用 `score2audio oracle` 從原譜裁圖獨立讀譜，先固定答案，再比較候選 MIDI。詳見[讀譜格式、局部驗收和全曲編譯](docs/oracle-builder.md)。
+
 ## 實機環境健檢與端到端自測
 
 ```bash

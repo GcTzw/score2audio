@@ -480,12 +480,12 @@ def _extract_omr_sheet_boxes(sheet_xml: bytes, sheet_idx: int) -> list[CropBox]:
 
 def _render_omr_source_crops(
     omr_archive_path: Path | None,
-    measure_count: int,
-    ordinals: set[int],
+    measure_count: int | None,
+    ordinals: set[int] | None,
     crops_dir: Path,
 ) -> dict[int, Path]:
     """Fallback source crop extractor for scanned PDFs using Audiveris .omr archive sheet PNG + XML."""
-    if not ordinals or omr_archive_path is None or not omr_archive_path.is_file():
+    if ordinals == set() or omr_archive_path is None or not omr_archive_path.is_file():
         return {}
     if not zipfile.is_zipfile(omr_archive_path):
         return {}
@@ -521,10 +521,17 @@ def _render_omr_source_crops(
             all_boxes: list[CropBox] = []
             for s_num in sorted(sheet_xmls):
                 xml_bytes = _read_zip_member_bounded(zf, sheet_xmls[s_num], MAX_XML_BYTES)
-                all_boxes.extend(_extract_omr_sheet_boxes(xml_bytes, s_num))
+                boxes = _extract_omr_sheet_boxes(xml_bytes, s_num)
+                if ordinals is None and (not boxes or s_num not in sheet_pngs):
+                    return {}
+                all_boxes.extend(boxes)
 
-            if len(all_boxes) != measure_count:
+            if measure_count is not None and len(all_boxes) != measure_count:
                 return {}
+            if ordinals is None:
+                if len(all_boxes) > 5000:
+                    return {}
+                ordinals = set(range(1, len(all_boxes) + 1))
 
             by_sheet: dict[int, list[tuple[int, CropBox]]] = {}
             for ord_num in sorted(ordinals):
