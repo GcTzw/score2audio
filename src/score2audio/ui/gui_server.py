@@ -16,9 +16,12 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
+import os
 from pathlib import Path
 import re
 import secrets
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -28,9 +31,17 @@ import uuid
 import webbrowser
 
 from score2audio import __version__
+from score2audio.adapters.base import build_popen_args
+from score2audio.adapters.musescore import MuseScoreAdapter
 from score2audio.config import run_doctor
 from score2audio.errors import ExitCode, Score2AudioError
-from score2audio.models import AuditReport, IssueBundleV1, SemanticsSummary, VerificationReport
+from score2audio.models import (
+    AuditReport,
+    IssueBundleV1,
+    ScorePatchV1,
+    SemanticsSummary,
+    VerificationReport,
+)
 from score2audio.pipeline import (
     apply_patch_to_job,
     audit_job,
@@ -47,15 +58,19 @@ from score2audio.workspace import (
     new_job_id,
     read_json_limited,
     safe_child_path,
+    sha256_file,
     utc_now_iso,
     validate_safe_token,
     write_json_atomic,
 )
-from score2audio.xml_score import MAX_PDF_BYTES, MAX_XML_BYTES
+from score2audio.xml_score import MAX_PDF_BYTES, MAX_XML_BYTES, read_score_file, serialize_score
 
 ASSETS_DIR = Path(__file__).resolve().parent / "gui_assets"
 MAX_PATCH_UPLOAD_BYTES = 2 * 1024 * 1024
+MAX_AUDIO_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_JSON_BODY_BYTES = 2_500_000
+
+AUDIO_UPLOAD_EXTS = frozenset({".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac"})
 
 ALLOWED_UPLOAD_EXTS: dict[str, int] = {
     ".pdf": MAX_PDF_BYTES,
@@ -63,6 +78,12 @@ ALLOWED_UPLOAD_EXTS: dict[str, int] = {
     ".xml": MAX_XML_BYTES,
     ".mxl": MAX_XML_BYTES,
     ".json": MAX_PATCH_UPLOAD_BYTES,
+    ".mp3": MAX_AUDIO_UPLOAD_BYTES,
+    ".wav": MAX_AUDIO_UPLOAD_BYTES,
+    ".flac": MAX_AUDIO_UPLOAD_BYTES,
+    ".m4a": MAX_AUDIO_UPLOAD_BYTES,
+    ".ogg": MAX_AUDIO_UPLOAD_BYTES,
+    ".aac": MAX_AUDIO_UPLOAD_BYTES,
 }
 
 ALLOWED_DOWNLOAD_EXTS = frozenset(
@@ -83,10 +104,122 @@ def _sanitize_upload_filename(raw_name: str) -> tuple[str, str]:
     if ext not in ALLOWED_UPLOAD_EXTS:
         raise Score2AudioError(
             ExitCode.INPUT_ERROR,
-            f"不支援的檔案類型：{ext or '(無副檔名)'}（僅支援 .pdf/.musicxml/.xml/.mxl/.json）。",
+            f"不支援的檔案類型：{ext or '(無副檔名)'}（僅支援 .pdf/.musicxml/.xml/.mxl/.json 與常見音訊檔）。",
         )
     stem = p.stem[:80].strip() or "score"
     return stem, ext
+
+
+def build_ai_review_assistant(ws: JobWorkspace) -> dict[str, Any]:
+    """Generate a ready-to-paste subscription-AI review prompt and bound score2audio-patch-v1 template."""
+    manifest = ws.load_manifest()
+    active_score = ws.resolve_internal(manifest.active_musicxml)
+    active_sha = sha256_file(active_score) if (active_score and active_score.is_file()) else (manifest.active_sha256 or "")
+
+    audit_obj: AuditReport | None = None
+    audit_sha: str | None = None
+    if manifest.latest_audit_report:
+        ap = ws.resolve_internal(manifest.latest_audit_report)
+        if ap and ap.is_file():
+            audit_obj = AuditReport.model_validate(read_json_limited(ap))
+            audit_sha = sha256_file(ap)
+
+    bundle_obj: IssueBundleV1 | None = None
+    has_zip = False
+    if manifest.latest_bundle:
+        bp = ws.resolve_internal(manifest.latest_bundle)
+        if bp and bp.is_file():
+            bundle_obj = IssueBundleV1.model_validate(read_json_limited(bp))
+            has_zip = (bp.parent / "ai-review-pack.zip").is_file()
+
+    bindings: dict[str, str] = {"base_musicxml_sha256": active_sha}
+    if manifest.pdf_sha256:
+        bindings["pdf_sha256"] = manifest.pdf_sha256
+    if audit_sha:
+        bindings["audit_report_sha256"] = audit_sha
+    if manifest.reference_sha256:
+        bindings["reference_sha256"] = manifest.reference_sha256
+
+    if bundle_obj is not None and bundle_obj.bindings.get("base_musicxml_sha256") == active_sha:
+        for k, v in bundle_obj.bindings.items():
+            if isinstance(v, str) and v:
+                bindings[k] = v
+
+    patch_template: dict[str, Any] = {
+        "schema_version": "score2audio-patch-v1",
+        "job_id": manifest.job_id,
+        "author": {
+            "kind": "ai",
+            "model": "subscription-ai",
+            "pass_name": "visual_proofing",
+        },
+        "bindings": bindings,
+        "operations": [],
+        "questions_for_human": [],
+    }
+    # Validate generated template against canonical Pydantic schema
+    ScorePatchV1.model_validate(patch_template)
+
+    issue_lines: list[str] = []
+    if audit_obj:
+        combined = list(audit_obj.quality_issues) + list(audit_obj.rhythm_advisories)
+        for iss in combined[:25]:
+            issue_lines.append(f"- {iss.issue_id} | 第 {iss.measure} 小節 (p.{iss.page}) | [{iss.code}] {iss.detail}")
+        if len(combined) > 25:
+            issue_lines.append(f"- （其餘 {len(combined) - 25} 項請見 ai-review-pack.zip 內的 issue-bundle.json）")
+    if not issue_lines:
+        issue_lines.append("- 目前確定性稽核無阻斷性疑點；請協助檢查速度、反覆、力度、踏板或明顯錯音。")
+
+    template_json = json.dumps(patch_template, ensure_ascii=False, indent=2)
+    prompt_lines = [
+        "你是專業鋼琴製譜校對員。請依據我附加的 `ai-review-pack.zip`（內含 `issue-bundle.json` 與問題小節的原譜／MuseScore 並排裁圖），協助產出一份可直接套用回 Score2Audio v2 的 `score2audio-patch-v1` JSON 補丁。",
+        "",
+        "【工作資訊】",
+        f"- Job ID: {manifest.job_id}",
+        f"- 現行版本: v{manifest.version:03d}",
+        f"- 來源檔名: {Path(manifest.source_input).name}",
+        "",
+        "【待檢核疑點摘要】",
+        *issue_lines,
+        "",
+        "【必須遵守的把關規則】",
+        "1. **不可更改 `bindings` 裡的 SHA-256 雜湊值**，否則把關引擎會拒絕套用。",
+        "2. **看不清楚或有歧義的音符絕不可猜測**：請將該操作 `confidence` 設為低於 `0.85`，並把問題寫進 `questions_for_human` 交由人工決定。",
+        "3. **修改音高（`set_note_pitch`）或刪除音符（`remove_note_or_rest`）必須提供精確 `before` 快照**（例如 `{\"step\":\"F\",\"alter\":0,\"octave\":4}`），且修改時值必須維持該小節拍數守恆。",
+        "4. **允許的操作白名單（`op`）**：`set_note_pitch`、`set_note_duration`、`set_tuplet_group`、`insert_note_or_rest`、`remove_note_or_rest`、`set_octave_shift`、`set_tempo`、`set_dynamic`、`set_pedal`、`set_key_signature`、`set_time_signature`、`set_repeat_or_ending`。",
+        "5. 每個操作皆須填寫唯一 `id`（如 `op-01`）、`target`（含 `measure`、`staff`、`voice`，改音符另附 `onset_quarter` 與 `note_index`）、`confidence`（0.0～1.0）與簡短 `evidence`。",
+        "",
+        "【請以此模板回傳純 JSON（不要加額外解說或尾端註解）】",
+        "```json",
+        template_json,
+        "```",
+        "",
+        "【單一操作範例（僅供參考，請依實際裁圖填入 `operations`）】",
+        "```json",
+        json.dumps(
+            {
+                "id": "op-01",
+                "issue_id": (audit_obj.quality_issues[0].issue_id if audit_obj and audit_obj.quality_issues else "ISS-001"),
+                "op": "set_note_pitch",
+                "target": {"measure": 1, "staff": "1", "voice": "1", "onset_quarter": "0", "note_index": 0},
+                "before": {"step": "F", "alter": 0, "octave": 4},
+                "after": {"step": "F", "alter": 1, "octave": 4},
+                "confidence": 0.95,
+                "evidence": "原譜裁圖顯示該音符前有升記號（F#4），但辨識結果遺漏。",
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        "```",
+    ]
+    return {
+        "job_id": manifest.job_id,
+        "version": manifest.version,
+        "has_zip": has_zip,
+        "bindings": bindings,
+        "patch_template": patch_template,
+        "prompt_text": "\n".join(prompt_lines),
+    }
 
 
 @dataclass
@@ -113,8 +246,46 @@ class BackgroundTask:
         }
 
 
+@dataclass
+class _JobWatcher:
+    job_id: str
+    edit_file: Path
+    stop_event: threading.Event
+    thread: threading.Thread | None = None
+    active: bool = True
+    auto_render: bool = True
+    fmt: str = "mp3"
+    tempo: int = 88
+    strict: bool = False
+    started_at_utc: str = field(default_factory=utc_now_iso)
+    events_count: int = 0
+    last_event: str | None = None
+    last_event_at_utc: str | None = None
+    last_error: str | None = None
+
+    def to_dict(self, ws_root: Path) -> dict[str, Any]:
+        try:
+            rel_edit = self.edit_file.relative_to(ws_root).as_posix()
+        except ValueError:
+            rel_edit = self.edit_file.name
+        return {
+            "active": self.active,
+            "edit_file": str(self.edit_file),
+            "edit_file_rel": rel_edit,
+            "auto_render": self.auto_render,
+            "format": self.fmt,
+            "tempo": self.tempo,
+            "strict": self.strict,
+            "started_at_utc": self.started_at_utc,
+            "events_count": self.events_count,
+            "last_event": self.last_event,
+            "last_event_at_utc": self.last_event_at_utc,
+            "last_error": self.last_error,
+        }
+
+
 class GuiAppState:
-    """Thread-safe workspace, upload, and background-task state for the local GUI server."""
+    """Thread-safe workspace, upload, watcher, and background-task state for the local GUI server."""
 
     def __init__(
         self,
@@ -136,10 +307,20 @@ class GuiAppState:
         self._lock = threading.Lock()
         self._tasks: dict[str, BackgroundTask] = {}
         self._uploads: dict[str, Path] = {}
+        self._watchers: dict[str, _JobWatcher] = {}
         self._doctor_cache: tuple[float, dict[str, Any]] | None = None
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="s2a-gui")
 
     def shutdown(self) -> None:
+        with self._lock:
+            watchers = list(self._watchers.values())
+            self._watchers.clear()
+        for w in watchers:
+            w.active = False
+            w.stop_event.set()
+        for w in watchers:
+            if w.thread is not None and w.thread.is_alive():
+                w.thread.join(timeout=1.5)
         self._executor.shutdown(wait=False, cancel_futures=True)
 
     def get_doctor(self, *, refresh: bool = False) -> dict[str, Any]:
@@ -270,7 +451,230 @@ class GuiAppState:
             "panel_path": panel_rel_path,
             "semantics": semantics_data,
             "verification": verification_data,
+            "watch": self.get_watch_status(job_id),
         }
+
+    def get_watch_status(self, job_id: str) -> dict[str, Any]:
+        ws = self.get_workspace(job_id)
+        with self._lock:
+            watcher = self._watchers.get(job_id)
+            if watcher is not None:
+                return watcher.to_dict(ws.root)
+        edit_file = ws.inbox_dir / "confirmed.musicxml"
+        return {
+            "active": False,
+            "edit_file": str(edit_file),
+            "edit_file_rel": "inbox/confirmed.musicxml",
+            "auto_render": True,
+            "format": "mp3",
+            "tempo": 88,
+            "strict": False,
+            "started_at_utc": None,
+            "events_count": 0,
+            "last_event": None,
+            "last_event_at_utc": None,
+            "last_error": None,
+        }
+
+    def stop_job_watch(self, job_id: str) -> dict[str, Any]:
+        ws = self.get_workspace(job_id)
+        ws.load_manifest()
+        with self._lock:
+            watcher = self._watchers.pop(job_id, None)
+        if watcher is not None:
+            watcher.active = False
+            watcher.stop_event.set()
+            if watcher.thread is not None and watcher.thread.is_alive():
+                watcher.thread.join(timeout=1.5)
+        return self.get_watch_status(job_id)
+
+    def start_job_watch(
+        self,
+        job_id: str,
+        *,
+        launch_musescore: bool = True,
+        auto_render: bool = True,
+        fmt: str = "mp3",
+        tempo: int = 88,
+        strict: bool = False,
+        min_confidence: float = 0.85,
+        poll_interval: float = 0.5,
+        settle_seconds: float = 0.4,
+    ) -> dict[str, Any]:
+        ws = self.get_workspace(job_id)
+        manifest = ws.load_manifest()
+        fmt = fmt.lower().strip()
+        if fmt not in ("mp3", "wav"):
+            raise Score2AudioError(ExitCode.INPUT_ERROR, f"不支援的輸出格式：{fmt}")
+        tempo = max(20, min(300, int(tempo)))
+        poll_interval = max(0.08, min(5.0, float(poll_interval)))
+        settle_seconds = max(0.05, min(5.0, float(settle_seconds)))
+
+        # Stop any prior watcher for this job cleanly before starting a new session
+        self.stop_job_watch(job_id)
+
+        edit_path = ws.inbox_dir / "confirmed.musicxml"
+        active_score = ws.resolve_internal(manifest.active_musicxml)
+        if active_score is None or not active_score.is_file():
+            raise Score2AudioError(ExitCode.IO_ERROR, "找不到目前作用中的 MusicXML 檔案。")
+        if launch_musescore or not edit_path.is_file():
+            shutil.copy2(active_score, edit_path)
+
+        initial_score_sha = sha256_file(edit_path) if edit_path.is_file() else ""
+        seen_scores: set[str] = {initial_score_sha} if initial_score_sha else set()
+        seen_patches: set[str] = set()
+        for pname in ("approved-patch.json", "score-patch.json", "score-tempo-patch.json"):
+            cand = ws.inbox_dir / pname
+            if cand.is_file() and not cand.is_symlink():
+                try:
+                    seen_patches.add(sha256_file(cand))
+                except OSError:
+                    pass
+
+        launched_pid: int | None = None
+        if launch_musescore:
+            ms = MuseScoreAdapter(self.musescore_exe)
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(
+                build_popen_args([str(ms.exe), str(edit_path)]),
+                **popen_kwargs,
+            )
+            launched_pid = proc.pid
+
+        stop_event = threading.Event()
+        watcher = _JobWatcher(
+            job_id=job_id,
+            edit_file=edit_path,
+            stop_event=stop_event,
+            active=True,
+            auto_render=auto_render,
+            fmt=fmt,
+            tempo=tempo,
+            strict=strict,
+            last_event="已開啟 MuseScore 並啟動存檔監聽" if launch_musescore else "已啟動 inbox/ 存檔監聽",
+            last_event_at_utc=utc_now_iso(),
+        )
+
+        def _watch_loop() -> None:
+            probes: dict[Path, tuple[int, int, float]] = {}
+            while not stop_event.is_set():
+                now = time.monotonic()
+                # 1. Watch confirmed.musicxml (human MuseScore save)
+                if edit_path.is_file() and not edit_path.is_symlink():
+                    try:
+                        st = edit_path.stat()
+                    except OSError:
+                        st = None
+                    if st is not None:
+                        prev = probes.get(edit_path)
+                        if prev is None or (prev[0], prev[1]) != (st.st_size, st.st_mtime_ns):
+                            probes[edit_path] = (st.st_size, st.st_mtime_ns, now)
+                        elif now - prev[2] >= settle_seconds:
+                            try:
+                                sig = sha256_file(edit_path)
+                            except OSError:
+                                sig = ""
+                            if sig and sig not in seen_scores:
+                                seen_scores.add(sig)
+                                try:
+                                    root, ns, _ = read_score_file(edit_path)
+                                    cur_manifest = ws.load_manifest()
+                                    ws.save_version(cur_manifest, serialize_score(root, ns), label="musescore-edit")
+                                    audit_job(ws)
+                                    msg = f"偵測到存檔更新，已自動建立 v{cur_manifest.version:03d} 並完成稽核"
+                                    if auto_render:
+                                        vrep, _ = render_and_verify_job(
+                                            ws,
+                                            fmt=fmt,
+                                            fallback_tempo=tempo,
+                                            strict=strict,
+                                            musescore_exe=self.musescore_exe,
+                                            ffmpeg_exe=self.ffmpeg_exe,
+                                        )
+                                        msg += f"與渲染（{vrep.status}）"
+                                    with self._lock:
+                                        watcher.events_count += 1
+                                        watcher.last_event = msg
+                                        watcher.last_event_at_utc = utc_now_iso()
+                                        watcher.last_error = None
+                                except Exception as exc:
+                                    with self._lock:
+                                        watcher.last_error = f"處理存檔更新失敗：{exc}"
+                                        watcher.last_event_at_utc = utc_now_iso()
+
+                # 2. Watch inbox patches (e.g. exported approved-patch.json from offline review panel)
+                for pname in ("approved-patch.json", "score-patch.json", "score-tempo-patch.json"):
+                    cand = ws.inbox_dir / pname
+                    if not cand.is_file() or cand.is_symlink():
+                        continue
+                    try:
+                        st = cand.stat()
+                    except OSError:
+                        continue
+                    prev = probes.get(cand)
+                    if prev is None or (prev[0], prev[1]) != (st.st_size, st.st_mtime_ns):
+                        probes[cand] = (st.st_size, st.st_mtime_ns, now)
+                        continue
+                    if now - prev[2] < settle_seconds:
+                        continue
+                    try:
+                        sig = sha256_file(cand)
+                    except OSError:
+                        continue
+                    if sig in seen_patches:
+                        continue
+                    seen_patches.add(sig)
+                    try:
+                        rep, _ = apply_patch_to_job(ws, cand, min_confidence=min_confidence)
+                        if rep.status == "applied":
+                            audit_job(ws)
+                            msg = f"自動套用 {pname}（{len(rep.applied_operation_ids)} 項）並完成稽核"
+                            if auto_render:
+                                vrep, _ = render_and_verify_job(
+                                    ws,
+                                    fmt=fmt,
+                                    fallback_tempo=tempo,
+                                    strict=strict,
+                                    musescore_exe=self.musescore_exe,
+                                    ffmpeg_exe=self.ffmpeg_exe,
+                                )
+                                msg += f"與渲染（{vrep.status}）"
+                        else:
+                            msg = f"已檢查 {pname}，結果：{rep.status}"
+                        with self._lock:
+                            watcher.events_count += 1
+                            watcher.last_event = msg
+                            watcher.last_event_at_utc = utc_now_iso()
+                            watcher.last_error = None
+                    except Exception as exc:
+                        with self._lock:
+                            watcher.last_error = f"自動套用 {pname} 失敗：{exc}"
+                            watcher.last_event_at_utc = utc_now_iso()
+
+                stop_event.wait(poll_interval)
+
+            with self._lock:
+                watcher.active = False
+
+        t = threading.Thread(target=_watch_loop, name=f"s2a-watch-{job_id[:12]}", daemon=True)
+        watcher.thread = t
+        with self._lock:
+            self._watchers[job_id] = watcher
+        t.start()
+
+        info = watcher.to_dict(ws.root)
+        info["launched_musescore"] = launch_musescore
+        if launched_pid is not None:
+            info["launched_pid"] = launched_pid
+        return info
 
     def start_task(
         self,
@@ -541,6 +945,12 @@ class _GuiRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, self.server.state.get_task(m_task.group(1)))
                 return
 
+            m_ai = re.fullmatch(r"/api/jobs/([A-Za-z0-9._-]+)/ai-assistant", path)
+            if m_ai:
+                ws = self.server.state.get_workspace(m_ai.group(1))
+                self._send_json(HTTPStatus.OK, build_ai_review_assistant(ws))
+                return
+
             m_file = re.fullmatch(r"/api/jobs/([A-Za-z0-9._-]+)/file", path)
             if m_file:
                 rel = qs.get("path", [""])[0]
@@ -624,10 +1034,28 @@ class _GuiRequestHandler(BaseHTTPRequestHandler):
                 job_id = m_pack.group(1)
                 ws = state.get_workspace(job_id)
                 ws.load_manifest()
+                body = self._read_json_body()
+                raw_extra = body.get("extra_suspect_measures")
+                extra_measures: list[int] | None = None
+                if raw_extra is not None:
+                    if not isinstance(raw_extra, list) or len(raw_extra) > 64:
+                        raise Score2AudioError(ExitCode.INPUT_ERROR, "extra_suspect_measures 須為最多 64 項的小節編號清單。")
+                    cleaned_m: list[int] = []
+                    for item in raw_extra:
+                        if isinstance(item, bool) or not isinstance(item, int) or not (1 <= item <= 5000):
+                            raise Score2AudioError(ExitCode.INPUT_ERROR, f"無效的小節編號：{item}")
+                        if item not in cleaned_m:
+                            cleaned_m.append(item)
+                    extra_measures = cleaned_m or None
 
                 def _run_pack(task: BackgroundTask) -> dict[str, Any]:
                     task.message = "正在產生原譜與 MuseScore 並排裁圖與 AI 檢核包..."
-                    pack_job(ws, musescore_exe=state.musescore_exe, create_zip=True)
+                    pack_job(
+                        ws,
+                        extra_suspect_measures=extra_measures,
+                        musescore_exe=state.musescore_exe,
+                        create_zip=True,
+                    )
                     task.message = "正在建立離線 HTML 校譜面板..."
                     panel_job(ws, musescore_exe=state.musescore_exe)
                     return state.get_job_detail(job_id)
@@ -692,6 +1120,37 @@ class _GuiRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            m_watch_start = re.fullmatch(r"/api/jobs/([A-Za-z0-9._-]+)/watch/start", path)
+            if m_watch_start:
+                job_id = m_watch_start.group(1)
+                body = self._read_json_body()
+                watch_info = state.start_job_watch(
+                    job_id,
+                    launch_musescore=bool(body.get("launch_musescore", True)),
+                    auto_render=bool(body.get("auto_render", True)),
+                    fmt=str(body.get("format") or "mp3"),
+                    tempo=int(body.get("tempo") or 88),
+                    strict=bool(body.get("strict", False)),
+                    min_confidence=float(body.get("min_confidence", 0.85)),
+                    poll_interval=float(body.get("poll_interval", 0.5)),
+                    settle_seconds=float(body.get("settle_seconds", 0.4)),
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"watch": watch_info, "job": state.get_job_detail(job_id)},
+                )
+                return
+
+            m_watch_stop = re.fullmatch(r"/api/jobs/([A-Za-z0-9._-]+)/watch/stop", path)
+            if m_watch_stop:
+                job_id = m_watch_stop.group(1)
+                watch_info = state.stop_job_watch(job_id)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"watch": watch_info, "job": state.get_job_detail(job_id)},
+                )
+                return
+
             m_sem = re.fullmatch(r"/api/jobs/([A-Za-z0-9._-]+)/semantics", path)
             if m_sem:
                 job_id = m_sem.group(1)
@@ -712,9 +1171,19 @@ class _GuiRequestHandler(BaseHTTPRequestHandler):
                 fmt = str(body.get("format") or "mp3").lower().strip()
                 tempo = int(body.get("tempo") or 88)
                 strict = bool(body.get("strict", True))
+                ref_audio_path = state.resolve_upload(body.get("reference_audio_upload_id"))
+                if ref_audio_path is not None and ref_audio_path.suffix.lower() not in AUDIO_UPLOAD_EXTS:
+                    raise Score2AudioError(
+                        ExitCode.INPUT_ERROR,
+                        f"參考音訊格式不支援：{ref_audio_path.suffix}（支援 .mp3/.wav/.flac/.m4a/.ogg/.aac）。",
+                    )
 
                 def _run_render(task: BackgroundTask) -> dict[str, Any]:
-                    task.message = f"正在使用 MuseScore 4 渲染 {fmt.upper()} 與驗證音檔..."
+                    task.message = (
+                        f"正在渲染 {fmt.upper()} 並與參考音訊進行 A2 對齊比對..."
+                        if ref_audio_path is not None
+                        else f"正在使用 MuseScore 4 渲染 {fmt.upper()} 與驗證音檔..."
+                    )
                     render_and_verify_job(
                         ws,
                         fmt=fmt,
@@ -722,6 +1191,7 @@ class _GuiRequestHandler(BaseHTTPRequestHandler):
                         strict=strict,
                         musescore_exe=state.musescore_exe,
                         ffmpeg_exe=state.ffmpeg_exe,
+                        reference_audio=ref_audio_path,
                     )
                     return state.get_job_detail(job_id)
 

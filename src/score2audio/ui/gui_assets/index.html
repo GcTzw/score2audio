@@ -141,11 +141,45 @@
         <div class="surface" id="cardPatch">
           <div class="surface-head">
             <div>
-              <h3>套用受控補丁與演奏語意檢查</h3>
-              <p class="muted">貼上或上傳 score2audio-patch-v1 JSON；所有變更皆經 SHA-256 綁定、拍值守恆與八度配對把關。</p>
+              <h3>套用受控補丁、MuseScore 修譜與語意檢查</h3>
+              <p class="muted">此步驟為選填：若只想先聽辨識結果可直接跳至第 4 步渲染；若需修正錯音，可使用訂閱 AI 補丁或直接用 MuseScore 修譜。</p>
             </div>
             <div class="btn-group">
               <button class="btn ghost" id="btnSemantics" type="button">檢查演奏語意摘要</button>
+            </div>
+          </div>
+
+          <div class="helper-panel">
+            <div class="helper-panel-text">
+              <strong>訂閱 AI 審譜協作（ChatGPT / Claude / Gemini，免 API Key）</strong>
+              <p class="muted">① 先於第 2 步下載 <code>ai-review-pack.zip</code> → ② 複製已綁定 SHA-256 的提示詞，連同壓縮檔傳給 AI → ③ 將 AI 回傳的 JSON 貼回下方套用。</p>
+            </div>
+            <div class="btn-group">
+              <button class="btn secondary sm" id="btnCopyAiPrompt" type="button">複製 AI 審譜提示詞</button>
+              <button class="btn ghost sm" id="btnPreviewAiPrompt" type="button">預覽提示詞</button>
+              <button class="btn ghost sm" id="btnLoadPatchTemplate" type="button">帶入空白補丁範本</button>
+            </div>
+          </div>
+
+          <div class="watch-panel" id="watchPanel">
+            <div class="watch-panel-head">
+              <div>
+                <strong>MuseScore 人工修譜＋存檔自動重跑（Watch）</strong>
+                <span class="badge" id="watchStatusBadge">未監聽</span>
+                <p class="muted">直接在本機 MuseScore 編輯目前樂譜，按下 Ctrl+S 存檔（或由離線面板匯出補丁到 inbox/）即自動建立新版本、稽核並重算音檔。</p>
+              </div>
+              <div class="btn-group">
+                <button class="btn secondary sm" id="btnOpenMuseScoreWatch" type="button">用 MuseScore 開啟並監聽存檔</button>
+                <button class="btn ghost sm" id="btnWatchOnly" type="button">僅啟動資料夾監聽</button>
+                <button class="btn ghost sm hidden" id="btnStopWatch" type="button">停止監聽</button>
+              </div>
+            </div>
+            <div class="watch-panel-meta">
+              <label class="field checkbox-field inline-check">
+                <input type="checkbox" id="watchAutoRender" checked />
+                <span>偵測到存檔後自動重新渲染試聽</span>
+              </label>
+              <div class="muted mono" id="watchStatusDetail"></div>
             </div>
           </div>
 
@@ -165,7 +199,7 @@
           </div>
 
           <label class="field">
-            <span>或直接貼上補丁 JSON</span>
+            <span>或直接貼上 score2audio-patch-v1 JSON</span>
             <textarea id="patchTextarea" rows="6" class="mono" placeholder='{"schema_version": "score2audio-patch-v1", ...}'></textarea>
           </label>
 
@@ -181,7 +215,7 @@
           <div class="surface-head">
             <div>
               <h3>渲染音檔與播放驗證</h3>
-              <p class="muted">透過 MuseScore 4 輸出音檔，並以連音 MIDI 前置與 FFmpeg 音量偵測確認非靜音。</p>
+              <p class="muted">透過 MuseScore 4 輸出音檔，並以連音 MIDI 前置與 FFmpeg 音量偵測確認非靜音；可選配參考音訊進行 A2 聲學比對。</p>
             </div>
           </div>
 
@@ -203,6 +237,15 @@
             </label>
           </div>
 
+          <div class="a2-upload-row">
+            <label class="field">
+              <span>參考音訊比對（A2，選填 — 支援 .mp3 / .wav / .flac / .m4a / .ogg）</span>
+              <input type="file" id="refAudioInput" accept=".mp3,.wav,.flac,.m4a,.ogg,.aac" />
+            </label>
+            <button class="btn ghost sm hidden" id="btnClearRefAudio" type="button">清除參考音訊</button>
+            <p class="muted">上傳本機合法原曲錄音後，系統會於本機解碼並比對和聲／音域覆蓋率，自動反推可疑小節供裁圖複檢（需已安裝 <code>audio-review</code> 選配套件）。</p>
+          </div>
+
           <div class="action-bar">
             <button class="btn primary lg" id="btnRender" type="button">渲染音檔並驗證</button>
           </div>
@@ -215,6 +258,7 @@
               <a class="btn ghost hidden" id="linkDownloadMidi" href="#">下載 MIDI</a>
             </div>
           </div>
+          <div class="a2-stage hidden" id="a2Stage"></div>
           <div class="result-box hidden" id="renderResultBox"></div>
         </div>
       </section>

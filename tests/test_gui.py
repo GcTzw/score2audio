@@ -209,6 +209,191 @@ class TestGuiServer(unittest.TestCase):
                 srv.state.shutdown()
                 srv.server_close()
 
+    def test_gui_ai_assistant_watch_and_a2_reference_audio(self) -> None:
+        from score2audio.models import ScorePatchV1
+
+        fixture = FIXTURES / "engine-samples" / "Practice-Demo.musicxml"
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            omr, synth = make_fake_engines(d)
+            ff = make_fake_ffmpeg(d)
+            srv = create_gui_server(
+                workspace_root=d / "gui-jobs",
+                port=0,
+                musescore_exe=synth,
+                audiveris_exe=omr,
+                ffmpeg_exe=ff,
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                _, _, body = self._request(port, "GET", "/")
+                m_tok = re.search(rb'<meta name="s2a-token" content="([^"]+)"', body)
+                assert m_tok is not None
+                token = m_tok.group(1).decode("ascii")
+                post_hdrs = {"X-Score2Audio-Token": token, "Content-Type": "application/json"}
+
+                # Ingest fixture
+                st_up, _, up_raw = self._request(
+                    port,
+                    "POST",
+                    "/api/upload",
+                    body=fixture.read_bytes(),
+                    headers={"X-Score2Audio-Token": token, "X-Filename": "demo.musicxml"},
+                )
+                self.assertEqual(st_up, 200, up_raw)
+                upload_id = json.loads(up_raw.decode("utf-8"))["upload_id"]
+
+                st_ing, _, ing_raw = self._request(
+                    port,
+                    "POST",
+                    "/api/jobs/ingest",
+                    body=json.dumps({"upload_id": upload_id, "auto_vector_ref": False}).encode("utf-8"),
+                    headers=post_hdrs,
+                )
+                self.assertEqual(st_ing, 202, ing_raw)
+                ing_task = json.loads(ing_raw.decode("utf-8"))
+                job_id = ing_task["job_id"]
+                ing_done = self._poll_task(port, ing_task["task_id"])
+                self.assertEqual(ing_done["status"], "done", ing_done)
+                active_sha = ing_done["result"]["manifest"]["active_sha256"]
+
+                # 1. AI Assistant endpoint returns bound prompt + valid ScorePatchV1 template
+                st_ai, _, ai_raw = self._request(port, "GET", f"/api/jobs/{job_id}/ai-assistant")
+                self.assertEqual(st_ai, 200, ai_raw)
+                ai_data = json.loads(ai_raw.decode("utf-8"))
+                self.assertEqual(ai_data["bindings"]["base_musicxml_sha256"], active_sha)
+                self.assertIn(active_sha, ai_data["prompt_text"])
+                validated_tpl = ScorePatchV1.model_validate(ai_data["patch_template"])
+                self.assertEqual(validated_tpl.bindings.base_musicxml_sha256, active_sha)
+
+                # 2. Live watch mode (without launching GUI MuseScore) detects confirmed.musicxml save & auto-renders
+                st_ws, _, ws_raw = self._request(
+                    port,
+                    "POST",
+                    f"/api/jobs/{job_id}/watch/start",
+                    body=json.dumps(
+                        {
+                            "launch_musescore": False,
+                            "auto_render": True,
+                            "format": "mp3",
+                            "tempo": 90,
+                            "poll_interval": 0.1,
+                            "settle_seconds": 0.08,
+                        }
+                    ).encode("utf-8"),
+                    headers=post_hdrs,
+                )
+                self.assertEqual(st_ws, 200, ws_raw)
+                ws_payload = json.loads(ws_raw.decode("utf-8"))
+                self.assertTrue(ws_payload["watch"]["active"])
+                edit_file = Path(ws_payload["watch"]["edit_file"])
+                self.assertTrue(edit_file.is_file())
+
+                # Simulate human saving an edited score in MuseScore (valid XML edit changing SHA)
+                xml_text = edit_file.read_text(encoding="utf-8")
+                self.assertIn("</score-partwise>", xml_text)
+                edit_file.write_text(
+                    xml_text.replace("</score-partwise>", "<!-- human-edit -->\n</score-partwise>"),
+                    encoding="utf-8",
+                )
+
+                deadline = time.monotonic() + 15.0
+                latest_detail = None
+                while time.monotonic() < deadline:
+                    st_j, _, j_raw = self._request(port, "GET", f"/api/jobs/{job_id}")
+                    self.assertEqual(st_j, 200)
+                    latest_detail = json.loads(j_raw.decode("utf-8"))
+                    if (
+                        latest_detail["manifest"]["version"] >= 2
+                        and latest_detail["watch"]["events_count"] >= 1
+                        and latest_detail["verification"] is not None
+                    ):
+                        break
+                    time.sleep(0.15)
+                assert latest_detail is not None
+                self.assertGreaterEqual(latest_detail["manifest"]["version"], 2, latest_detail["watch"])
+                self.assertGreaterEqual(latest_detail["watch"]["events_count"], 1, latest_detail["watch"])
+                self.assertIsNotNone(latest_detail["verification"])
+
+                st_stop, _, stop_raw = self._request(
+                    port,
+                    "POST",
+                    f"/api/jobs/{job_id}/watch/stop",
+                    body=b"{}",
+                    headers=post_hdrs,
+                )
+                self.assertEqual(st_stop, 200, stop_raw)
+                self.assertFalse(json.loads(stop_raw.decode("utf-8"))["watch"]["active"])
+
+                # 3. Extra suspect measure packing validates input and packs requested measure
+                st_bad_pack, _, _ = self._request(
+                    port,
+                    "POST",
+                    f"/api/jobs/{job_id}/pack",
+                    body=json.dumps({"extra_suspect_measures": [99999]}).encode("utf-8"),
+                    headers=post_hdrs,
+                )
+                self.assertEqual(st_bad_pack, 400)
+
+                st_pack, _, pack_raw = self._request(
+                    port,
+                    "POST",
+                    f"/api/jobs/{job_id}/pack",
+                    body=json.dumps({"extra_suspect_measures": [1]}).encode("utf-8"),
+                    headers=post_hdrs,
+                )
+                self.assertEqual(st_pack, 202, pack_raw)
+                pack_done = self._poll_task(port, json.loads(pack_raw.decode("utf-8"))["task_id"])
+                self.assertEqual(pack_done["status"], "done", pack_done)
+                bundle_measures = [it["measure_ordinal"] for it in pack_done["result"]["bundle"]["items"]]
+                self.assertIn(1, bundle_measures)
+
+                # 4. Reference audio upload (A2) rejects non-audio uploads for reference_audio_upload_id
+                st_bad_ref, _, _ = self._request(
+                    port,
+                    "POST",
+                    f"/api/jobs/{job_id}/render",
+                    body=json.dumps({"format": "mp3", "reference_audio_upload_id": upload_id}).encode("utf-8"),
+                    headers=post_hdrs,
+                )
+                self.assertEqual(st_bad_ref, 400)
+
+                # Upload a fake reference MP3 and run A2-attached render cleanly
+                st_au, _, au_raw = self._request(
+                    port,
+                    "POST",
+                    "/api/upload",
+                    body=b"ID3" + b"\x00" * 512,
+                    headers={"X-Score2Audio-Token": token, "X-Filename": "ref_recording.mp3"},
+                )
+                self.assertEqual(st_au, 200, au_raw)
+                ref_audio_id = json.loads(au_raw.decode("utf-8"))["upload_id"]
+
+                st_ren, _, ren_raw = self._request(
+                    port,
+                    "POST",
+                    f"/api/jobs/{job_id}/render",
+                    body=json.dumps(
+                        {
+                            "format": "mp3",
+                            "tempo": 88,
+                            "strict": True,
+                            "reference_audio_upload_id": ref_audio_id,
+                        }
+                    ).encode("utf-8"),
+                    headers=post_hdrs,
+                )
+                self.assertEqual(st_ren, 202, ren_raw)
+                ren_done = self._poll_task(port, json.loads(ren_raw.decode("utf-8"))["task_id"])
+                self.assertEqual(ren_done["status"], "done", ren_done)
+                self.assertIsNotNone(ren_done["result"]["verification"]["audio_comparison"])
+            finally:
+                srv.shutdown()
+                srv.state.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
