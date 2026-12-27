@@ -15,9 +15,10 @@
    - [路線 B｜支援 MCP 的桌面 AI（Claude Desktop / Cursor / Windsurf）](#路線-b支援-mcp-的桌面-aiclaude-desktop--cursor--windsurf)
    - [路線 C｜支援本地 Agent Skill 的訂閱 AI（Antigravity / Claude Code / Codex / Gemini CLI）](#路線-c支援本地-agent-skill-的訂閱-aiantigravity--claude-code--codex--gemini-cli)
 5. [命令列（CLI）常用指令速查](#命令列cli常用指令速查)
-6. [實機環境健檢與端到端自測](#實機環境健檢與端到端自測)
-7. [資安防護與版權／隱私隔離](#資安防護與版權隱私隔離)
-8. [開發與自動化測試](#開發與自動化測試)
+6. [建立獨立逐音基準與驗證等級（Oracle Builder）](#建立獨立逐音基準與驗證等級oracle-builder)
+7. [實機環境健檢與端到端自測](#實機環境健檢與端到端自測)
+8. [資安防護與版權／隱私隔離](#資安防護與版權隱私隔離)
+9. [開發與自動化測試](#開發與自動化測試)
 
 ---
 
@@ -214,7 +215,7 @@ pip install -e ".[all]"
 
 #### 4. 重新啟動桌面 AI 並開始使用
 
-重啟後你會看到 8 個本機工具已載入（`score2audio_doctor`、`score2audio_ingest`、`score2audio_audit`、`score2audio_pack`、`score2audio_apply_patch`、`score2audio_semantics`、`score2audio_render_verify`、`score2audio_panel`）。直接用自然語言下指令即可：
+重啟後你會看到 10 個本機工具已載入（`score2audio_doctor`、`score2audio_ingest`、`score2audio_audit`、`score2audio_pack`、`score2audio_diff`、`score2audio_ack`、`score2audio_apply_patch`、`score2audio_semantics`、`score2audio_render_verify`、`score2audio_panel`）。直接用自然語言下指令即可：
 
 > 「請先用 `score2audio_doctor` 檢查我的環境，然後幫我把 `D:\Scores\my-piece.pdf` 匯入到 `D:\Scores\job-01`，跑稽核與雙邊裁圖，針對有疑點的小節做視覺校對並用受控補丁修正，最後渲染成 MP3。」
 
@@ -244,23 +245,36 @@ pip install -e ".[all]"
 # 1. 匯入 PDF / MusicXML 到不可變工作目錄（掃描譜可加 --alt-omr homr）
 score2audio ingest "score.pdf" --job "D:\Scores\job-01" --json
 
-# 2. 確定性初篩（八度線、音頭對照、合併小節、連音提醒、雙引擎差異）
+# 2. 確定性初篩（八度線、反覆/房號、多聲部超拍、譜號音域異常、伴奏層漏音、音頭對照與雙引擎差異）
 score2audio audit "D:\Scores\job-01" --json
+# 若要連 warning 一併視為阻擋門檻：
+score2audio audit "D:\Scores\job-01" --strict --fail-on warning --json
 
-# 3. 切出疑點小節局部裁圖與 XML 片段（產生 ai-review-pack.zip，不含整份 PDF）
+# 3. 切出疑點小節局部裁圖與 XML 片段（自動支援向量 PDF 與 Audiveris .omr 裁圖，不含整份 PDF）
 score2audio pack "D:\Scores\job-01" --json
-# 若要針對特定小節補切裁圖（例如 A2 反推的小節）：
-score2audio pack "D:\Scores\job-01" --extra-measure 12 --extra-measure 24 --json
+# 手動指定小節複核（標記為 MANUAL_REVIEW_MEASURE）：
+score2audio pack "D:\Scores\job-01" --extra-measure 121 --extra-measure 125 --json
+# 若為 A2 參考音訊反推的疑點小節：
+score2audio pack "D:\Scores\job-01" --extra-measure 12 --extra-source audio_a2 --json
 
-# 4. 驗證並原子套用 AI（或人工）產出的 score2audio-patch-v1 補丁
+# 4. 驗證並原子套用 AI（或人工）產出的 score2audio-patch-v1 補丁（自動輸出 patch-rNNN-diff.json）
 score2audio apply "D:\Scores\job-01" --patch "./patch.json" --min-confidence 0.85 --json
+
+# 4b. 比對修補前後差異（音高 / 時值 / 延音 / 結構改動）並產生「原譜 / 修補前 / 修補後」三欄驗證 HTML
+score2audio diff "D:\Scores\job-01" --panel --json
+
+# 4c. 對「已目視原譜確認無誤」的 warning / advisory 加上綁定該小節 XML 雜湊的複核註記（嚴格禁止靜音 blocker）
+score2audio ack "D:\Scores\job-01" --measure 78 --code CLEF_REGISTER_ANOMALY --note "原譜確為 Db1 低音八度" --json
+score2audio ack "D:\Scores\job-01" --list --json
 
 # 5. 匯出演奏語意摘要（反覆、速度、踏板、歌詞／力度混淆、隱藏力度覆寫）
 score2audio semantics "D:\Scores\job-01" --json
 
 # 6. MIDI 前置檢查、MuseScore 渲染與分層驗收（可選 --reference-audio 或 --oracle）
 score2audio render "D:\Scores\job-01" --format mp3 --strict --json
+score2audio render "D:\Scores\job-01" --format mp3 --strict --fail-on warning --json
 score2audio render "D:\Scores\job-01" --format mp3 --reference-audio "D:\Scores\ref.mp3" --json
+score2audio render "D:\Scores\job-01" --format mp3 --strict --oracle "D:\Scores\reference\oracle.json" --json
 
 # 7. 產生零外部連線的離線並排 HTML 審核頁，或啟動 inbox/ 存檔自動續跑
 score2audio panel "D:\Scores\job-01" --patch "./patch.json"
@@ -269,9 +283,54 @@ score2audio watch "D:\Scores\job-01"
 
 ---
 
-## 建立獨立逐音基準
+## 建立獨立逐音基準與驗證等級（Oracle Builder）
 
-使用 `score2audio oracle` 從原譜裁圖獨立讀譜，先固定答案，再比較候選 MIDI。詳見[讀譜格式、局部驗收和全曲編譯](docs/oracle-builder.md)。
+一般的 MIDI 拍長與起音數覆蓋率只能確認「有沒有少彈或多彈」，但若沒有**獨立於 OMR 之外的標準答案**，仍無法保證每個音高與起音都與原譜逐音一致。
+
+`score2audio oracle` 提供一套**來源隔離、雜湊防篡改**的獨立讀譜與逐音驗收流程（完整欄位規格請見 [`docs/oracle-builder.md`](docs/oracle-builder.md)）：
+
+> **獨立性原則**：交給讀譜者（人工或全新 AI 對話）時，只能提供 `oracle prepare` 產出的原譜裁圖與空白 `reading.json`，**絕不可**把 OMR 產出的 MusicXML、補丁或候選 MIDI 混給讀譜者，避免「自己改考卷」。
+
+### 標準操作流程（5 步驟）
+
+```bash
+# 1. 從原譜 PDF 切出所有小節原譜裁圖並建立空白讀譜表（與 OMR 辨識音符完全隔離）
+score2audio oracle prepare "D:\Scores\score.pdf" --out "D:\Scores\reference" --json
+
+# 2. 複製 reading.json 為 work.json，請人工或獨立讀譜者逐節填入拍號、調號與音符／休止事件
+#    （可用 `score2audio schema reading` 檢視完整 JSON Schema）
+
+# 3. 匯入讀譜草稿（支援分批提交；會寫入不可變編號快照 reading-0001.json 並驗證所有裁圖 SHA-256）
+score2audio oracle import "D:\Scores\reference" "D:\Scores\reference\work.json" --json
+
+# 4. 稽核讀譜表（檢查涵蓋率、信心門檻 >= 0.85、每聲部拍值守恆、和弦不重複與跨小節延音閉合）
+score2audio oracle audit "D:\Scores\reference" --json
+# 若目前只讀完特定幾小節，可先做局部稽核與局部 MIDI 抽驗（成功回報 partial_match）：
+score2audio oracle audit "D:\Scores\reference" --measure 30 --measure 31 --json
+score2audio oracle compare "D:\Scores\reference" "D:\Scores\candidate.mid" --measure 30 --measure 31 --panel --job "D:\Scores\job-01" --json
+
+# 5. 全曲讀譜就緒後，編譯為 oracle.json（v1 驗音高/起音/速度/力度差；v2 另驗放鍵區間與踏板）並交給 render 嚴格驗收
+score2audio oracle compile "D:\Scores\reference" --format v1 --json
+score2audio oracle compare "D:\Scores\reference" "D:\Scores\candidate.mid" --format v1 --panel --job "D:\Scores\job-01" --json
+score2audio render "D:\Scores\job-01" --format mp3 --strict --oracle "D:\Scores\reference\oracle.json" --json
+```
+
+- `oracle compare --panel` 會產出離線可開的 `comparison.html`；加上 `--job <job_dir>` 會在同一頁面並排顯示「原譜裁圖 / 初次辨識 / 目前版本 / 獨立讀譜事件 / 差異明細」。
+- `render --oracle` 會強制核對 `oracle.json` 的 `provenance.pdf_sha256` 與小節數是否與當前工作完全一致，防止誤拿別份樂譜的基準檔驗收。
+
+### 渲染報告的驗證證據等級（`evidence_level`）
+
+成功渲染後，`verification-report.json` 會依實際完成的證據深度回報 `evidence_level`：
+
+| `evidence_level` | 意義與達成條件 |
+| --- | --- |
+| `preview_ready` | 完成音訊渲染與基本檢查，尚未通過無疑點嚴格模式或尚缺獨立基準（僅供試聽）。 |
+| `structure_verified` | `--strict` 渲染通過、0 稽核疑點與連音提醒、且 MIDI 播放覆蓋率驗證通過。 |
+| `cross_checked` | 符合 `structure_verified`，且額外完成第二套 OMR 引擎（`--alt-omr` / `--compare-score`）交叉比對。 |
+| `verified_oracle` | 通過與原譜 PDF 雜湊綁定的全曲獨立 `oracle.json` MIDI 逐音驗收。 |
+| `human_verified` | 通過全曲 `oracle.json` 驗收，且讀譜表中**全部小節皆標記為 `human_confirmed`（具名人工覆核）**。 |
+
+---
 
 ## 實機環境健檢與端到端自測
 
@@ -300,13 +359,13 @@ score2audio selftest --include-omr --out selftest-report.json
 ## 開發與自動化測試
 
 ```bash
-# Windows (CMD)
+# 推薦：使用 pytest 執行完整測試套件（含 unittest 與 oracle builder 測試）
+pytest -v -m "not real_engines"
+
+# Windows (CMD) 亦可使用 unittest 執行標準單元測試
 set PYTHONPATH=src;.
 python -m unittest discover -s tests -v
 
 # macOS / Linux
 PYTHONPATH=src:. python3 -m unittest discover -s tests -v
-
-# 若已安裝 pytest
-pytest -v -m "not real_engines"
 ```
