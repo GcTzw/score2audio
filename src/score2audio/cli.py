@@ -17,10 +17,13 @@ from score2audio.models import (
     VerificationReport,
 )
 from score2audio.pipeline import (
+    ack_warning_in_job,
     apply_patch_to_job,
     audit_job,
+    clear_review_acks_in_job,
     diff_job,
     ingest_job,
+    load_review_acks,
     pack_job,
     panel_job,
     render_and_verify_job,
@@ -178,6 +181,63 @@ def audit(
     blocking = report.blocker_count if fail_on == "blocker" else (report.blocker_count + report.warning_count)
     if strict and blocking > 0:
         sys.exit(ExitCode.AUDIT_OR_OMR_BLOCKED)
+
+
+@cli.command("ack")
+@click.argument("job_dir", type=click.Path(path_type=Path))
+@click.option("--measure", "measure_ordinal", type=int, default=None, help="1-based measure ordinal to acknowledge.")
+@click.option("--code", type=str, default=None, help="Audit warning/advisory code (blockers cannot be acknowledged).")
+@click.option("--staff", type=str, default=None, help="Optional staff number filter.")
+@click.option("--note", type=str, default=None, help="Human/AI review note explaining why the warning matches the source score.")
+@click.option("--reviewed-by", default="human", show_default=True)
+@click.option("--list", "list_only", is_flag=True, help="List current review acknowledgements.")
+@click.option("--clear", "clear_acks", is_flag=True, help="Clear matching (or all) review acknowledgements.")
+@click.option("--json", "as_json", is_flag=True)
+def ack_cmd(
+    job_dir: Path,
+    measure_ordinal: int | None,
+    code: str | None,
+    staff: str | None,
+    note: str | None,
+    reviewed_by: str,
+    list_only: bool,
+    clear_acks: bool,
+    as_json: bool,
+) -> None:
+    """Record, list, or clear hash-bound acknowledgements for verified warnings/advisories (never blockers)."""
+    ws = JobWorkspace(job_dir)
+    if list_only:
+        ws.load_manifest()
+        ack_file = load_review_acks(ws)
+        _emit(ack_file.model_dump(mode="json"), as_json)
+        return
+    if clear_acks:
+        ack_file, ack_path = clear_review_acks_in_job(ws, measure_ordinal=measure_ordinal, code=code)
+        audit_rep, _ = audit_job(ws)
+        out = ack_file.model_dump(mode="json")
+        out["ack_path"] = str(ack_path)
+        out["remaining_warnings"] = audit_rep.warning_count
+        _emit(out, as_json)
+        return
+    if measure_ordinal is None or not code or not note:
+        raise Score2AudioError(
+            ExitCode.INPUT_ERROR,
+            "新增複核註記需同時提供 --measure、--code 與 --note（或改用 --list / --clear）。",
+        )
+    ack_file, ack_path = ack_warning_in_job(
+        ws,
+        measure_ordinal=measure_ordinal,
+        code=code,
+        note=note,
+        staff=staff,
+        reviewed_by=reviewed_by,
+    )
+    audit_rep, _ = audit_job(ws)
+    out = ack_file.model_dump(mode="json")
+    out["ack_path"] = str(ack_path)
+    out["remaining_warnings"] = audit_rep.warning_count
+    out["acknowledged_count"] = audit_rep.acknowledged_count
+    _emit(out, as_json)
 
 
 @cli.command()

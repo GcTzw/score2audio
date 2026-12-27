@@ -70,9 +70,30 @@ class AuditReport(BaseModel):
     needs_rhythm_preflight: bool = False
     quality_issues: list[Issue] = Field(default_factory=list)
     rhythm_advisories: list[Issue] = Field(default_factory=list)
+    acknowledged_issues: list[dict[str, Any]] = Field(default_factory=list)
     quality_issue_count: int = 0
     blocker_count: int = 0
     warning_count: int = 0
+    acknowledged_count: int = 0
+
+
+class ReviewAckEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    measure_ordinal: int = Field(..., ge=1, le=5000)
+    code: str = Field(..., min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
+    staff: str | None = Field(default=None, max_length=16)
+    measure_xml_sha256: str = Field(..., min_length=1, max_length=128)
+    note: str = Field(..., min_length=2, max_length=500)
+    reviewed_by: str = Field(default="human", max_length=64)
+    created_at_utc: str
+
+
+class ReviewAckFile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["score2audio-ack-v1"] = "score2audio-ack-v1"
+    entries: list[ReviewAckEntry] = Field(default_factory=list, max_length=512)
 
 
 # --- Controlled Declarative Patch Schema (score2audio-patch-v1) ---

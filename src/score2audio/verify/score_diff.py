@@ -31,6 +31,22 @@ def _midi_name(midi: int) -> str:
     return f"{_MIDI_NAMES[midi % 12]}{(midi // 12) - 1}"
 
 
+def _note_tie_state(note_el, ns: str) -> str:
+    types = {
+        (t.attrib.get("type") or "").strip().lower()
+        for t in note_el.findall(ns + "tie")
+    }
+    has_start = "start" in types
+    has_stop = "stop" in types
+    if has_start and has_stop:
+        return "both"
+    if has_start:
+        return "start"
+    if has_stop:
+        return "stop"
+    return "none"
+
+
 def _measure_event_groups(measure_el, ns: str, divisions: int, ordinal: int) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
     """Group sounding non-grace notes by (staff, voice, onset_quarter_str)."""
     events, _ = extract_measure_events(measure_el, ns, divisions, ordinal=ordinal)
@@ -40,19 +56,115 @@ def _measure_event_groups(measure_el, ns: str, divisions: int, ordinal: int) -> 
             continue
         if ev.element.attrib.get("print-object") == "no":
             continue
-        is_tie_stop = any(t.attrib.get("type") == "stop" for t in ev.element.findall(ns + "tie"))
+        tie_state = _note_tie_state(ev.element, ns)
         key = (ev.staff, ev.voice, str(ev.onset))
         groups.setdefault(key, []).append(
             {
                 "midi": ev.midi_pitch,
                 "pitch": _format_pitch(ev.step, ev.alter, ev.octave, ev.midi_pitch),
                 "duration": str(ev.duration),
-                "tie_stop": is_tie_stop,
+                "tie": tie_state,
             }
         )
     for vals in groups.values():
-        vals.sort(key=lambda item: (item["midi"], item["duration"], item["tie_stop"]))
+        vals.sort(key=lambda item: (item["midi"], item["duration"], item["tie"]))
     return groups
+
+
+def _measure_structure_snapshot(measure_el, ns: str) -> dict[str, list[dict[str, Any]]]:
+    """Capture canonical structural markings in a measure (barlines, repeats/endings, clefs, keys, times, tempos, 8va, dynamics, pedals)."""
+    barlines: list[dict[str, Any]] = []
+    for bl in measure_el.findall(ns + "barline"):
+        loc = (bl.attrib.get("location") or "right").strip()
+        style = (bl.findtext(ns + "bar-style") or "").strip() or None
+        rep = bl.find(ns + "repeat")
+        rep_dir = (rep.attrib.get("direction") or "").strip() if rep is not None else None
+        end = bl.find(ns + "ending")
+        end_num = (end.attrib.get("number") or "").strip() if end is not None else None
+        end_type = (end.attrib.get("type") or "").strip() if end is not None else None
+        if any((style, rep_dir, end_num, end_type)):
+            barlines.append(
+                {
+                    "location": loc,
+                    "bar_style": style,
+                    "repeat": rep_dir,
+                    "ending_number": end_num,
+                    "ending_type": end_type,
+                }
+            )
+    barlines.sort(key=lambda x: (x["location"], str(x["ending_number"] or ""), str(x["ending_type"] or ""), str(x["repeat"] or "")))
+
+    clefs: list[dict[str, Any]] = []
+    keys: list[dict[str, Any]] = []
+    times: list[dict[str, Any]] = []
+    for attr in measure_el.findall(ns + "attributes"):
+        for c in attr.findall(ns + "clef"):
+            clefs.append(
+                {
+                    "staff": (c.attrib.get("number") or "1").strip(),
+                    "sign": (c.findtext(ns + "sign") or "").strip(),
+                    "line": (c.findtext(ns + "line") or "").strip(),
+                    "octave_change": (c.findtext(ns + "clef-octave-change") or "").strip() or None,
+                }
+            )
+        for k in attr.findall(ns + "key"):
+            keys.append(
+                {
+                    "fifths": (k.findtext(ns + "fifths") or "").strip(),
+                    "mode": (k.findtext(ns + "mode") or "").strip() or None,
+                }
+            )
+        for tm in attr.findall(ns + "time"):
+            times.append(
+                {
+                    "beats": (tm.findtext(ns + "beats") or "").strip(),
+                    "beat_type": (tm.findtext(ns + "beat-type") or "").strip(),
+                }
+            )
+
+    tempos: list[dict[str, Any]] = []
+    octave_shifts: list[dict[str, Any]] = []
+    dynamics: list[dict[str, Any]] = []
+    pedals: list[dict[str, Any]] = []
+    for d in measure_el.findall(ns + "direction"):
+        staff = (d.findtext(ns + "staff") or "1").strip()
+        snd = d.find(ns + "sound")
+        if snd is not None and "tempo" in snd.attrib:
+            tempos.append({"tempo": snd.attrib["tempo"].strip()})
+        for dt in d.findall(ns + "direction-type"):
+            for metro in dt.findall(ns + "metronome"):
+                tempos.append(
+                    {
+                        "beat_unit": (metro.findtext(ns + "beat-unit") or "").strip(),
+                        "per_minute": (metro.findtext(ns + "per-minute") or "").strip(),
+                    }
+                )
+            for sh in dt.findall(ns + "octave-shift"):
+                octave_shifts.append(
+                    {
+                        "staff": staff,
+                        "number": (sh.attrib.get("number") or "1").strip(),
+                        "type": (sh.attrib.get("type") or "").strip(),
+                        "size": (sh.attrib.get("size") or "8").strip(),
+                    }
+                )
+            for dyn in dt.findall(ns + "dynamics"):
+                marks = sorted(ch.tag.split("}")[-1] for ch in dyn)
+                if marks:
+                    dynamics.append({"staff": staff, "marks": marks})
+            for ped in dt.findall(ns + "pedal"):
+                pedals.append({"staff": staff, "type": (ped.attrib.get("type") or "").strip()})
+
+    return {
+        "barlines": barlines,
+        "clefs": clefs,
+        "keys": keys,
+        "times": times,
+        "tempos": tempos,
+        "octave_shifts": octave_shifts,
+        "dynamics": dynamics,
+        "pedals": pedals,
+    }
 
 
 def diff_midi_files(before_midi: Path, after_midi: Path) -> dict[str, Any]:
@@ -133,7 +245,7 @@ def diff_scores(
     before_midi: Path | None = None,
     after_midi: Path | None = None,
 ) -> dict[str, Any]:
-    """Compare two MusicXML/MXL versions measure-by-measure, highlighting pitch, onset, and duration deltas."""
+    """Compare two MusicXML/MXL versions measure-by-measure, highlighting pitch, duration, tie, onset, and structural deltas."""
     b_root, b_ns, b_count = read_score_file(before_path)
     a_root, a_ns, a_count = read_score_file(after_path)
     b_states = iter_measure_states(b_root, b_ns)
@@ -145,6 +257,8 @@ def diff_scores(
     total_added = 0
     total_removed = 0
     total_duration_changes = 0
+    total_tie_changes = 0
+    total_structural_changes = 0
 
     max_count = max(b_count, a_count)
     for idx in range(max_count):
@@ -159,12 +273,23 @@ def diff_scores(
         a_groups = (
             _measure_event_groups(a_st.element, a_ns, a_st.divisions, ordinal) if a_st is not None else {}
         )
+        b_struct = _measure_structure_snapshot(b_st.element, b_ns) if b_st is not None else {}
+        a_struct = _measure_structure_snapshot(a_st.element, a_ns) if a_st is not None else {}
 
-        if b_groups == a_groups:
+        structural_changes: list[dict[str, Any]] = []
+        for kind in ("barlines", "clefs", "keys", "times", "tempos", "octave_shifts", "dynamics", "pedals"):
+            b_val = b_struct.get(kind, [])
+            a_val = a_struct.get(kind, [])
+            if b_val != a_val:
+                structural_changes.append({"kind": kind, "before": b_val, "after": a_val})
+        total_structural_changes += len(structural_changes)
+
+        if b_groups == a_groups and not structural_changes:
             continue
 
         pitch_changes: list[dict[str, Any]] = []
         duration_changes: list[dict[str, Any]] = []
+        tie_changes: list[dict[str, Any]] = []
         added: list[dict[str, Any]] = []
         removed: list[dict[str, Any]] = []
 
@@ -195,17 +320,34 @@ def diff_scores(
                 )
                 total_pitch_changes += max(len(b_evs), len(a_evs))
             elif b_evs and a_evs and b_pitches == a_pitches:
-                duration_changes.append(
-                    {
-                        "staff": staff,
-                        "voice": voice,
-                        "onset": onset_str,
-                        "pitches": [e["pitch"] for e in a_evs],
-                        "before_durations": [e["duration"] for e in b_evs],
-                        "after_durations": [e["duration"] for e in a_evs],
-                    }
-                )
-                total_duration_changes += len(a_evs)
+                b_durs = [e["duration"] for e in b_evs]
+                a_durs = [e["duration"] for e in a_evs]
+                b_ties = [e["tie"] for e in b_evs]
+                a_ties = [e["tie"] for e in a_evs]
+                if b_durs != a_durs:
+                    duration_changes.append(
+                        {
+                            "staff": staff,
+                            "voice": voice,
+                            "onset": onset_str,
+                            "pitches": [e["pitch"] for e in a_evs],
+                            "before_durations": b_durs,
+                            "after_durations": a_durs,
+                        }
+                    )
+                    total_duration_changes += len(a_evs)
+                if b_ties != a_ties:
+                    tie_changes.append(
+                        {
+                            "staff": staff,
+                            "voice": voice,
+                            "onset": onset_str,
+                            "pitches": [e["pitch"] for e in a_evs],
+                            "before_ties": b_ties,
+                            "after_ties": a_ties,
+                        }
+                    )
+                    total_tie_changes += len(a_evs)
             elif a_evs and not b_evs:
                 added.append(
                     {
@@ -238,6 +380,8 @@ def diff_scores(
                 "measure_label": label,
                 "pitch_changes": pitch_changes,
                 "duration_changes": duration_changes,
+                "tie_changes": tie_changes,
+                "structural_changes": structural_changes,
                 "added": added,
                 "removed": removed,
             }
@@ -260,6 +404,8 @@ def diff_scores(
             "changed_measure_count": len(changed_measures),
             "pitch_changes": total_pitch_changes,
             "duration_changes": total_duration_changes,
+            "tie_changes": total_tie_changes,
+            "structural_changes": total_structural_changes,
             "added_notes": total_added,
             "removed_notes": total_removed,
             "before_note_ons": expected_sounding_note_ons(b_root, b_ns),

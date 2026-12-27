@@ -58,8 +58,9 @@ Apply through the deterministic gate:
 score2audio apply "<job_dir>" --patch "<patch_file>" --min-confidence 0.85 --json
 ```
 - If `status == "rejected"`, inspect `errors` (e.g., beat-duration conservation failure or stale `before` lock), fix the patch, and retry (at most 2 rounds).
-- After applying a patch, inspect the auto-generated `diff_report` (`patch-rNNN-diff.json`) or run `score2audio diff "<job_dir>" --panel --json` to verify exact pitch/onset deltas and 3-way (`source` / `before` / `after`) crops — coverage counts alone cannot catch 1-step pitch slips.
+- After applying a patch, inspect the auto-generated `diff_report` (`patch-rNNN-diff.json`) or run `score2audio diff "<job_dir>" --panel --json` to verify exact `pitch_changes`, `duration_changes`, `tie_changes`, and `structural_changes` alongside 3-way (`source` / `before` / `after`) crops — coverage counts alone cannot catch 1-step pitch slips.
 - Re-run `score2audio audit "<job_dir>" --json` to confirm the targeted issues are cleared.
+- If a remaining `warning` or `advisory` (such as a genuine extreme bass note in `CLEF_REGISTER_ANOMALY`) has been visually verified against the source crop as faithful to the original score, record a measure-XML-hash-bound acknowledgement via `score2audio ack "<job_dir>" --measure <ord> --code <CODE> --note "<reason>" --json` (blockers can never be acknowledged, and editing that measure automatically invalidates the acknowledgement).
 - If `status == "deferred_to_human"` or blockers remain after 2 rounds, run `score2audio panel "<job_dir>" --patch "<patch_file>"` and ask the user to review the offline HTML and save `approved-patch.json` (or `confirmed.musicxml`) into `<job_dir>/inbox/`.
 
 ### Step 5 — AI Active Enhancement Pass 2: Performance Semantics Review (Tool -> AI -> Gate)
