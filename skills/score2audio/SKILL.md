@@ -10,8 +10,9 @@ Use this skill to turn a local piano score (`.pdf`, `.musicxml`, or `.mxl`) into
 
 1. **Never edit raw MusicXML directly or rewrite a full score from memory.** All AI edits MUST be emitted as a validated `score2audio-patch-v1` JSON file (conforming to `references/patch-schema.json`) and applied via `score2audio apply`.
 2. **Never guess notes you cannot clearly see.** If a cropped measure image is blurry, missing, or musically ambiguous, set `confidence < 0.85` or put the ambiguity in `questions_for_human` and open the offline review panel (`score2audio panel`) for the user to decide.
-3. **Never overwrite source files or fake verification.** Keep job directories outside the git repository; never claim "note-for-note verified" when `status` is `preview_ready` (no independent oracle).
+3. **Never overwrite source files or fake verification.** Keep job directories outside the git repository; never claim "note-for-note verified" unless `evidence_level` is `verified_oracle` or `human_verified`.
 4. **Loop cap:** At most **2 automatic AI patch rounds** per stage. If blockers remain after 2 rounds, stop, generate the offline HTML panel, and hand off cleanly to the user.
+5. **Strict context isolation for independent oracle reading:** The main agent (which has seen OMR MusicXML, audit reports, patches, diffs, rendered crops, or MIDI) MUST NEVER author or edit the independent reading (`work.json`) itself. Always delegate source-only reading to a **fresh, clean-context subagent** (never fork/inherit conversation history) — or if the host tool has no subagents, hand off to a brand-new separate chat or human reader. An AI reader MUST set `source: "independent_ai"` and `review_status: "independent"` (or `"pending"`); NEVER forge `review_status: "human_confirmed"`.
 
 ## Step-by-Step Interleaved Workflow
 
@@ -80,14 +81,46 @@ Inspect the structured semantics summary:
 score2audio render "<job_dir>" --format mp3 --strict --json
 ```
 - `--strict` blocks on `blocker`-severity issues by default (`--fail-on blocker`); pass `--fail-on warning` to also gate on warnings, or `--no-strict` to produce a diagnostic preview while preserving all audit findings.
-- Pass `--oracle "<oracle.json>"` only for an independently authored complete reference. See [Oracle builder](../../docs/oracle-builder.md) in the repository. Use `oracle prepare` on the source PDF and give a fresh reader only the original and blank source pack. Never derive the reference from candidate XML, patches, renders, MIDI, or comparison results. Import and audit the reading before compiling it. For partial references use `oracle compare --measure` and report the selected scope only.
+- Pass `--oracle "<oracle.json>"` only for an independently authored complete reference produced via **Step 7** below.
 - Pass `--reference-audio "<local_recording>"` only when the user supplies a licensed local audio file.
 - If `rhythm_preflight == "blocked"`, inspect the MuseScore preflight log and affected tuplet measures (`TUPLET_SCOPE_REVIEW`), pack crops, and either propose a targeted tuplet patch or hand off to the user.
 - If `status == "playback_mismatch"` with `midi.playback_coverage`, `midi.playback_overlength`, or `midi.note_coverage`, inspect `midi_check.coverage` and `midi_check.failures`: fix spurious endings/repeats, multi-voice overflows, or silent voices and re-render.
 - If `suspect_measures_from_audio` is non-empty (from A2 acoustic comparison), run `score2audio pack "<job_dir>" --extra-measure <m1> ... --extra-source audio_a2 --json` once to visually inspect those exact measures for register (`8va`) or missing-note errors, without ever copying notes blindly from the recording. For manual spot checks without A2 reference audio, omit `--extra-source` (defaults to `manual` -> `MANUAL_REVIEW_MEASURE`).
 
+### Step 7 — Optional Independent Note-by-Note Oracle Verification (Isolated Subagent Protocol)
+Use this step when the user asks for note-for-note verification (`verified_oracle` / `partial_match`) beyond structural and MIDI coverage checks. See [`docs/oracle-builder.md`](../../docs/oracle-builder.md) for full schema rules.
+
+1. **Prepare a source-only pack (Main Agent):**
+   ```bash
+   score2audio oracle prepare "<input_pdf>" --out "<ref_dir>" --json
+   ```
+   Keep `<ref_dir>` separate from `<job_dir>`.
+2. **Spawn a clean-context blind-reader subagent (Context Firewall):**
+   - Launch a **fresh subagent with zero inherited conversation history** (do NOT fork the current session). If your host AI client does not support subagents, stop and ask the user to open a brand-new chat (or perform human reading) using only `<ref_dir>`.
+   - **Allowed inputs for the blind-reader subagent ONLY:**
+     - `<ref_dir>/crops/mNNNN-source.png` (for the requested measure range or full score)
+     - `<ref_dir>/reading.json` (blank template)
+     - Format specification (`docs/oracle-builder.md` or `score2audio schema reading`)
+   - **Strictly forbidden in the subagent prompt or file access:**
+     - NEVER reveal `<job_dir>`, OMR MusicXML, patches, `patch-diff.json`, MuseScore rendered crops, candidate MIDI, audit issues, or hints about suspected pitches/errors.
+   - **Required provenance in `work.json`:**
+     - The blind-reader subagent writes `<ref_dir>/work.json` with `source: "independent_ai"`, `author: "<model-or-role>"`, and per-measure `review_status: "independent"` (or `"pending"` whenever illegible or `confidence < 0.85`).
+     - NEVER set `review_status: "human_confirmed"` or invent a `reviewer` name on behalf of a human.
+3. **Freeze, audit, and compare (Main Agent):**
+   ```bash
+   score2audio oracle import "<ref_dir>" "<ref_dir>/work.json" --json
+   # For scoped spot checks (selected measures only -> partial_match):
+   score2audio oracle audit "<ref_dir>" --measure <m1> --measure <m2> --json
+   score2audio oracle compare "<ref_dir>" "<candidate_mid>" --measure <m1> --measure <m2> --panel --job "<job_dir>" --json
+   # For complete score verification (all measures ready -> verified_oracle):
+   score2audio oracle audit "<ref_dir>" --json
+   score2audio oracle compile "<ref_dir>" --format v1 --json
+   score2audio render "<job_dir>" --format mp3 --strict --oracle "<ref_dir>/oracle.json" --json
+   ```
+4. **No reverse contamination:** If `oracle compare` reports `playback_mismatch`, NEVER feed `comparison.json` or candidate MIDI back to the blind-reader subagent to "adjust the reference" toward the candidate. Inspect `comparison.html` against the original source crop: either patch `<job_dir>` if the candidate score is wrong, or ask the user to adjudicate/confirm the measure if the reading itself has a typo.
+
 ## Final Report Format to User
 Always state clearly:
-1. Final verification status (`verified_oracle` vs `preview_ready` vs `needs_review` vs `blocked`) and output paths.
-2. Summary of every applied AI patch operation (measure, change, evidence) and any deferred/human questions.
-3. Remaining limitations (e.g., whether an independent oracle or reference audio was used).
+1. Final verification `status` (`verified_oracle` / `preview_ready` / `needs_review` / `blocked`), `evidence_level` (`preview_ready` / `structure_verified` / `cross_checked` / `verified_oracle` / `human_verified`), and output paths.
+2. Summary of every applied AI patch operation (measure, change, evidence), any `score2audio ack` acknowledgements, and any deferred/human questions.
+3. Remaining limitations (e.g., whether an independent oracle was partial vs full-score, `independent_ai` vs `human_confirmed`, or whether reference audio was used).
