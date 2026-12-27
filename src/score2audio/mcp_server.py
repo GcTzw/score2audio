@@ -146,6 +146,34 @@ def create_server(*, allowed_root: Path | None = None):
         return out
 
     @mcp.tool()
+    def score2audio_ack(
+        job_dir: str,
+        measure_ordinal: int,
+        code: str,
+        note: str,
+        staff: str | None = None,
+        reviewed_by: str = "human",
+    ) -> dict:
+        """Record a measure-XML-hash-bound acknowledgement for a verified warning/advisory (forbids blockers)."""
+        from score2audio.pipeline import ack_warning_in_job
+
+        ws = JobWorkspace(_p(job_dir))
+        ack_file, ack_path = ack_warning_in_job(
+            ws,
+            measure_ordinal=measure_ordinal,
+            code=code,
+            note=note,
+            staff=staff,
+            reviewed_by=reviewed_by,
+        )
+        audit_rep, _ = audit_job(ws)
+        out = ack_file.model_dump(mode="json")
+        out["ack_path"] = str(ack_path)
+        out["remaining_warnings"] = audit_rep.warning_count
+        out["acknowledged_count"] = audit_rep.acknowledged_count
+        return out
+
+    @mcp.tool()
     def score2audio_apply_patch(
         job_dir: str,
         patch_json: str,

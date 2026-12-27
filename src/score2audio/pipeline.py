@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import time
 from typing import Literal
+from xml.etree import ElementTree as ET
 
 from score2audio.adapters.ffmpeg import FFmpegAdapter
 from score2audio.adapters.musescore import MuseScoreAdapter, validate_audio_file, validate_midi_file
@@ -28,9 +29,12 @@ from score2audio.bundle.packer import build_issue_bundle
 from score2audio.errors import ExitCode, Score2AudioError
 from score2audio.models import (
     AuditReport,
+    Issue,
     IssueBundleV1,
     JobManifest,
     PatchApplyReport,
+    ReviewAckEntry,
+    ReviewAckFile,
     ScorePatchV1,
     SemanticsSummary,
     VerificationReport,
@@ -48,6 +52,7 @@ from score2audio.verify.score_diff import diff_scores
 from score2audio.workspace import (
     JobWorkspace,
     read_json_limited,
+    sha256_bytes,
     sha256_file,
     utc_now_iso,
     write_json_atomic,
@@ -56,6 +61,7 @@ from score2audio.xml_score import (
     apply_fallback_tempo,
     expected_playback_quarters,
     expected_sounding_note_ons,
+    iter_measure_states,
     read_score_file,
     serialize_score,
     validate_pdf_input,
@@ -154,18 +160,26 @@ def ingest_job(
     return ws, manifest
 
 
-def audit_job(
+def _measure_xml_sha256(measure_el: ET.Element) -> str:
+    return sha256_bytes(ET.tostring(measure_el, encoding="utf-8"))
+
+
+def load_review_acks(ws: JobWorkspace) -> ReviewAckFile:
+    """Load persisted review acknowledgements for a job workspace, if present."""
+    if not ws.review_ack_path.is_file():
+        return ReviewAckFile()
+    raw = read_json_limited(ws.review_ack_path, max_bytes=1_000_000)
+    return ReviewAckFile.model_validate(raw)
+
+
+def _collect_raw_audit_issues(
     ws: JobWorkspace,
+    manifest: JobManifest,
+    root: ET.Element,
+    ns: str,
     *,
     compare_score: Path | None = None,
-) -> tuple[AuditReport, Path]:
-    """Stage 2: Run deterministic quality, rhythm, vector-reference, and dual-engine audits."""
-    manifest = ws.load_manifest()
-    score_path = ws.resolve_internal(manifest.active_musicxml)
-    if score_path is None or not score_path.is_file():
-        raise Score2AudioError(ExitCode.INPUT_ERROR, "工作目錄沒有有效的 active MusicXML。")
-
-    root, ns, measure_count = read_score_file(score_path)
+) -> tuple[list[Issue], bool, bool, Path | None, Path | None]:
     pdf_path = ws.resolve_rel(manifest.pdf_path, allow_external=True)
     ref_path = ws.resolve_rel(manifest.reference_path, allow_external=True)
 
@@ -182,26 +196,172 @@ def audit_job(
         issues.extend(compare_scores(root, ns, alt_root, alt_ns))
         alt_compared = True
 
+    return issues, q_res.reference_compared, alt_compared, pdf_path, ref_path
+
+
+def ack_warning_in_job(
+    ws: JobWorkspace,
+    *,
+    measure_ordinal: int,
+    code: str,
+    note: str,
+    staff: str | None = None,
+    reviewed_by: str = "human",
+) -> tuple[ReviewAckFile, Path]:
+    """Record a hash-bound acknowledgement for a verified warning/advisory (strictly forbids silencing blockers)."""
+    clean_note = note.strip()
+    if len(clean_note) < 2:
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "複核註記說明（--note）至少需 2 個字元。")
+    manifest = ws.load_manifest()
+    score_path = ws.resolve_internal(manifest.active_musicxml)
+    if score_path is None or not score_path.is_file():
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "工作目錄沒有有效的 active MusicXML。")
+
+    root, ns, measure_count = read_score_file(score_path)
+    if not 1 <= measure_ordinal <= measure_count:
+        raise Score2AudioError(ExitCode.INPUT_ERROR, f"小節序號超出範圍：{measure_ordinal}（全曲共 {measure_count} 小節）。")
+
+    raw_issues, _, _, _, _ = _collect_raw_audit_issues(ws, manifest, root, ns)
+    matches = [
+        i
+        for i in raw_issues
+        if i.measure_ordinal == measure_ordinal
+        and i.code == code
+        and (staff is None or i.staff == staff)
+    ]
+    if not matches:
+        raise Score2AudioError(
+            ExitCode.INPUT_ERROR,
+            f"第 {measure_ordinal} 小節目前沒有可註記的 {code} 警告或建議項目。",
+        )
+    if any(i.severity == "blocker" for i in matches):
+        raise Score2AudioError(
+            ExitCode.INPUT_ERROR,
+            f"嚴格禁止註記靜音 blocker 級別問題（第 {measure_ordinal} 小節 {code}）；請透過補丁或人工校譜修正。",
+        )
+
+    states = iter_measure_states(root, ns)
+    m_sha = _measure_xml_sha256(states[measure_ordinal - 1].element)
+    eff_staff = staff if staff is not None else matches[0].staff
+
+    ack_file = load_review_acks(ws)
+    new_entry = ReviewAckEntry(
+        measure_ordinal=measure_ordinal,
+        code=code,
+        staff=eff_staff,
+        measure_xml_sha256=m_sha,
+        note=clean_note,
+        reviewed_by=reviewed_by.strip() or "human",
+        created_at_utc=utc_now_iso(),
+    )
+    kept = [
+        e
+        for e in ack_file.entries
+        if not (e.measure_ordinal == measure_ordinal and e.code == code and e.staff == eff_staff)
+    ]
+    kept.append(new_entry)
+    ack_file = ReviewAckFile(entries=kept)
+    out_path = write_json_atomic(ws.review_ack_path, ack_file)
+    return ack_file, out_path
+
+
+def clear_review_acks_in_job(
+    ws: JobWorkspace,
+    *,
+    measure_ordinal: int | None = None,
+    code: str | None = None,
+) -> tuple[ReviewAckFile, Path]:
+    """Remove matching review acknowledgements (or all if no filters specified)."""
+    ws.load_manifest()
+    ack_file = load_review_acks(ws)
+    if measure_ordinal is None and code is None:
+        kept: list[ReviewAckEntry] = []
+    else:
+        kept = [
+            e
+            for e in ack_file.entries
+            if not (
+                (measure_ordinal is None or e.measure_ordinal == measure_ordinal)
+                and (code is None or e.code == code)
+            )
+        ]
+    ack_file = ReviewAckFile(entries=kept)
+    out_path = write_json_atomic(ws.review_ack_path, ack_file)
+    return ack_file, out_path
+
+
+def audit_job(
+    ws: JobWorkspace,
+    *,
+    compare_score: Path | None = None,
+) -> tuple[AuditReport, Path]:
+    """Stage 2: Run deterministic quality, rhythm, vector-reference, and dual-engine audits."""
+    manifest = ws.load_manifest()
+    score_path = ws.resolve_internal(manifest.active_musicxml)
+    if score_path is None or not score_path.is_file():
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "工作目錄沒有有效的 active MusicXML。")
+
+    root, ns, measure_count = read_score_file(score_path)
+    raw_issues, ref_compared, alt_compared, pdf_path, ref_path = _collect_raw_audit_issues(
+        ws, manifest, root, ns, compare_score=compare_score
+    )
+
+    acks = load_review_acks(ws)
+    active_issues: list[Issue] = []
+    acknowledged: list[dict] = []
+    if acks.entries:
+        measure_hashes = {
+            st.ordinal: _measure_xml_sha256(st.element)
+            for st in iter_measure_states(root, ns)
+        }
+        for issue in raw_issues:
+            matched_ack: ReviewAckEntry | None = None
+            # Security invariant: blockers can NEVER be acknowledged/silenced.
+            if issue.severity != "blocker" and issue.measure_ordinal is not None:
+                cur_sha = measure_hashes.get(issue.measure_ordinal)
+                for entry in acks.entries:
+                    if (
+                        entry.measure_ordinal == issue.measure_ordinal
+                        and entry.code == issue.code
+                        and (entry.staff is None or entry.staff == issue.staff)
+                        and entry.measure_xml_sha256 == cur_sha
+                    ):
+                        matched_ack = entry
+                        break
+            if matched_ack is not None:
+                rec = issue.model_dump(mode="json")
+                rec["ack_note"] = matched_ack.note
+                rec["reviewed_by"] = matched_ack.reviewed_by
+                rec["acknowledged_at_utc"] = matched_ack.created_at_utc
+                rec["measure_xml_sha256"] = matched_ack.measure_xml_sha256
+                acknowledged.append(rec)
+            else:
+                active_issues.append(issue)
+    else:
+        active_issues = raw_issues
+
     needs_preflight, advisories = inspect_rhythm(root, ns)
-    assign_issue_ids(issues, prefix="ISS")
+    assign_issue_ids(active_issues, prefix="ISS")
     assign_issue_ids(advisories, prefix="ADV")
 
-    blocker_count = sum(1 for i in issues if i.severity == "blocker")
-    warning_count = sum(1 for i in issues if i.severity == "warning")
+    blocker_count = sum(1 for i in active_issues if i.severity == "blocker")
+    warning_count = sum(1 for i in active_issues if i.severity == "warning")
     report = AuditReport(
         score_path=str(score_path),
         score_sha256=sha256_file(score_path),
         pdf_sha256=sha256_file(pdf_path) if (pdf_path and pdf_path.is_file()) else None,
         reference_sha256=sha256_file(ref_path) if (ref_path and ref_path.is_file()) else None,
         measure_count=measure_count,
-        reference_compared=q_res.reference_compared,
+        reference_compared=ref_compared,
         alt_engine_compared=alt_compared,
         needs_rhythm_preflight=needs_preflight,
-        quality_issues=issues,
+        quality_issues=active_issues,
         rhythm_advisories=advisories,
-        quality_issue_count=len(issues),
+        acknowledged_issues=acknowledged,
+        quality_issue_count=len(active_issues),
         blocker_count=blocker_count,
         warning_count=warning_count,
+        acknowledged_count=len(acknowledged),
     )
     out_path = write_json_atomic(ws.audits_dir / f"audit-v{manifest.version:03d}.json", report)
     manifest.latest_audit_report = str(out_path.relative_to(ws.root))

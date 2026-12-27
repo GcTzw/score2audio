@@ -250,10 +250,11 @@ def _render_source_crop(pdf_path: Path, box: CropBox, dest: Path) -> Path | None
         page = doc[box.page]
         try:
             w, h = page.get_size()
+            box_h = max(1.0, box.y1 - box.y0)
             left = max(0.0, box.x0 - 39.0)
             right = min(float(w), box.x1 + 31.0)
-            top = max(0.0, box.y0 - 46.0)
-            bottom = min(float(h), box.y1 + 31.0)
+            top = max(0.0, box.y0 - max(54.0, box_h * 0.28))
+            bottom = min(float(h), box.y1 + max(64.0, box_h * 0.36))
             im = page.render(scale=SOURCE_ZOOM, crop=(left, h - bottom, w - right, top)).to_pil()
             if im.width * im.height > MAX_IMAGE_PIXELS:
                 return None
@@ -261,7 +262,7 @@ def _render_source_crop(pdf_path: Path, box: CropBox, dest: Path) -> Path | None
                 (box.x0 - left) * SOURCE_ZOOM,
                 (box.y0 - top - 34.0) * SOURCE_ZOOM,
                 (box.x1 - left) * SOURCE_ZOOM,
-                (box.y1 - top + 16.0) * SOURCE_ZOOM,
+                (box.y1 - top + 28.0) * SOURCE_ZOOM,
             )
             return _save_framed_crop(im, (0, 0, im.width, im.height), local, dest)
         finally:
@@ -539,13 +540,16 @@ def _render_omr_source_crops(
                 with _open_image_safe(io.BytesIO(png_bytes)) as raw_im:
                     im = raw_im.convert("RGB")
                 for ord_num, box in entries:
-                    pad_x = max(24.0, (box.x1 - box.x0) * 0.14)
-                    pad_y = max(32.0, (box.y1 - box.y0) * 0.18)
+                    box_w = max(1.0, box.x1 - box.x0)
+                    box_h = max(1.0, box.y1 - box.y0)
+                    pad_x = max(24.0, box_w * 0.14)
+                    pad_top = max(56.0, box_h * 0.28)
+                    pad_bottom = max(72.0, box_h * 0.36)
                     dest = crops_dir / f"m{ord_num:04d}-source.png"
                     _save_framed_crop(
                         im,
-                        (box.x0 - pad_x, box.y0 - pad_y, box.x1 + pad_x, box.y1 + pad_y),
-                        (box.x0, box.y0 - pad_y * 0.35, box.x1, box.y1 + pad_y * 0.35),
+                        (box.x0 - pad_x, box.y0 - pad_top, box.x1 + pad_x, box.y1 + pad_bottom),
+                        (box.x0, box.y0 - pad_top * 0.45, box.x1, box.y1 + pad_bottom * 0.55),
                         dest,
                     )
                     rendered[ord_num] = dest

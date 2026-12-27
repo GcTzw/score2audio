@@ -628,7 +628,9 @@ def inspect_register_and_texture(root: ET.Element, ns: str) -> list[Issue]:
                 next_stat = rec_next["staff_stats"].get(staff)
                 if not prev_stat or not next_stat:
                     continue
-                if prev_stat["distinct_onsets"] < 6 or next_stat["distinct_onsets"] < 6:
+                p_on = prev_stat["distinct_onsets"]
+                n_on = next_stat["distinct_onsets"]
+                if min(p_on, n_on) < 4 or max(p_on, n_on) < 6 or (p_on + n_on) < 10:
                     continue
                 other_active = any(
                     o_staff != staff and o_stat["distinct_onsets"] >= 3

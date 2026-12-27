@@ -142,6 +142,10 @@ class JobWorkspace:
     def inbox_dir(self) -> Path:
         return self.root / "inbox"
 
+    @property
+    def review_ack_path(self) -> Path:
+        return self.root / "review-ack.json"
+
     def create(
         self,
         *,
