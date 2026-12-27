@@ -32,7 +32,17 @@ elif out.suffix == '.mid' and mode == 'missing-midi':
 elif out.suffix == '.mid' and mode == 'bad-midi':
     out.write_bytes(b'MThd' + bytes(10) + b'MTrk' + bytes(4))
 elif out.suffix == '.mid':
-    trk = bytes([0x00, 0x90, 0x3C, 0x50, 0x83, 0x60, 0x80, 0x3C, 0x00, 0x00, 0xFF, 0x2F, 0x00])
+    text = inp.read_text('utf-8', errors='ignore')
+    n_bars = max(1, text.count('<measure'))
+    quarters = 1 if mode == 'short-midi' else n_bars * 4
+    ticks = quarters * 480
+    vlq = [ticks & 0x7F]
+    ticks >>= 7
+    while ticks:
+        vlq.append((ticks & 0x7F) | 0x80)
+        ticks >>= 7
+    vlq.reverse()
+    trk = bytes([0x00, 0x90, 0x3C, 0x50]) + bytes(vlq) + bytes([0x80, 0x3C, 0x00, 0x00, 0xFF, 0x2F, 0x00])
     hdr = b'MThd' + (6).to_bytes(4, 'big') + (0).to_bytes(2, 'big') + (1).to_bytes(2, 'big') + (480).to_bytes(2, 'big')
     out.write_bytes(hdr + b'MTrk' + len(trk).to_bytes(4, 'big') + trk)
 elif out.suffix == '.wav':

@@ -19,6 +19,8 @@
 | `NOTE_HEAD_COUNT` | blocker | Recognized notehead count differs from vector PDF reference | Inspect crop; fix missing/extra note or chord via `add_note_or_rest` / `remove_note_or_rest` / `set_note_duration`. |
 | `TEMPO_MARK_REVIEW` | blocker | Source PDF has `♩=BPM` missing in MusicXML | Verify crop & onset; apply `set_tempo`. |
 | `OCTAVE_NO_STOP` / `OCTAVE_NO_START` | blocker | Unpaired `8va` / `8vb` start or stop | Inspect crop across affected measures; add matching `set_octave_shift`. |
+| `REPEAT_ENDING_STRUCTURE` | blocker | Orphaned, unclosed, overlapping, or repeat-less `<ending>` bracket | Inspect crop; remove spurious OMR ending via `set_repeat_or_ending` (`after: {"location": "...", "remove_ending": true}` with `before` lock) or complete missing `<repeat>`. |
+| `MEASURE_DURATION_OVERFLOW` | warning | Voice note sum or `backup`/`forward` timeline end exceeds time signature | Inspect crop & measure XML; fix misread durations/voices via `set_note_duration`, `remove_note_or_rest`, or MuseScore handoff. |
 | `TUPLET_SCOPE_REVIEW` | advisory | Contiguous 3:2 notes continue after a closed triplet marker | Inspect crop; fix grouping via `set_tuplet_group` if misread; always gated by MuseScore MIDI preflight. |
 | `ENGINE_NOTE_DISAGREEMENT` | blocker | Primary and secondary OMR engines disagree in this measure | Inspect crop + `alt_engine_events`; arbitrate strictly against original PDF crop. |
 | `TOTAL_MEASURE_COUNT` / `MERGED_MEASURE_CANDIDATE` | blocker | Missing barline merged two source measures into one | Inspect candidate crop; if structural split is complex, hand off to MuseScore via `panel`. |

@@ -74,7 +74,8 @@ _CODE_TO_ALLOWED_OPS: dict[str, list[AllowedPatchOp]] = {
         "set_key_signature",
         "set_octave_shift",
     ],
-    "MEASURE_DURATION_OVERFLOW": ["set_note_duration", "remove_note_or_rest", "set_tuplet_group"],
+    "MEASURE_DURATION_OVERFLOW": ["set_note_duration", "add_note_or_rest", "remove_note_or_rest", "set_tuplet_group"],
+    "REPEAT_ENDING_STRUCTURE": ["set_repeat_or_ending"],
     "UNPRINTED_DYNAMIC_OVERRIDE": ["set_dynamic"],
     "AUDIO_SUSPECT_MEASURE": [
         "set_note_pitch",
