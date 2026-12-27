@@ -47,7 +47,7 @@ score2audio pack "<job_dir>" --json
 
 ### Step 4 — AI Active Enhancement Pass 1: Visual & Symbol Proofing (AI -> Deterministic Gate)
 Compare each suspect measure's original crop against the recognized MusicXML and rendered crop:
-- Focus on high-impact OMR errors: missing accidentals (`set_note_pitch`), octave shifts (`set_octave_shift`), wrong durations/tuplets (`set_note_duration`, `set_tuplet_group`), multi-voice overflows or voice collapses (`replace_measure_voice`, specifying `target.staff`, `target.voice`, `before` lock such as `note_count`/`total_quarters`, and `after.events` with `onset`/`dur`/`pitch` or `rest: true` — the engine automatically rebuilds exact `<backup>`/`<forward>` timelines), missing tempo marks (`set_tempo`), or key/time signature errors (`set_key_signature`, `set_time_signature`).
+- Focus on high-impact OMR errors: missing accidentals (`set_note_pitch`), octave shifts (`set_octave_shift`), wrong durations/tuplets (`set_note_duration`, `set_tuplet_group`), multi-voice overflows or voice collapses (`replace_measure_voice`, specifying `target.staff`, `target.voice`, `before` lock such as `note_count`/`total_quarters`, and `after.events` with `onset`/`dur`/`pitch` or `rest: true` plus optional `beam`/`stem`/`print_object` and `after.auto_beam` — the engine automatically rebuilds exact `<backup>`/`<forward>` timelines and meter-aware beams), missing tempo marks (`set_tempo`), or key/time signature errors (`set_key_signature`, `set_time_signature`).
 - Check `crop_status` on each bundle item: only treat visual inspection as full side-by-side when `crop_status == "ok"` (both `source_crop_path` and `rendered_crop_path` present). If `crop_status == "partial"`, read `crop_note` and do not assume missing source crops match the rendered crop.
 - Write a strict `score2audio-patch-v1` JSON file using the exact `bindings` from `issue-bundle.json` (never alter hashes).
 - Every `set_note_pitch` or `remove_note_or_rest` MUST include an exact `before` snapshot matching the XML.
@@ -58,6 +58,7 @@ Apply through the deterministic gate:
 score2audio apply "<job_dir>" --patch "<patch_file>" --min-confidence 0.85 --json
 ```
 - If `status == "rejected"`, inspect `errors` (e.g., beat-duration conservation failure or stale `before` lock), fix the patch, and retry (at most 2 rounds).
+- After applying a patch, inspect the auto-generated `diff_report` (`patch-rNNN-diff.json`) or run `score2audio diff "<job_dir>" --panel --json` to verify exact pitch/onset deltas and 3-way (`source` / `before` / `after`) crops — coverage counts alone cannot catch 1-step pitch slips.
 - Re-run `score2audio audit "<job_dir>" --json` to confirm the targeted issues are cleared.
 - If `status == "deferred_to_human"` or blockers remain after 2 rounds, run `score2audio panel "<job_dir>" --patch "<patch_file>"` and ask the user to review the offline HTML and save `approved-patch.json` (or `confirmed.musicxml`) into `<job_dir>/inbox/`.
 
@@ -82,7 +83,7 @@ score2audio render "<job_dir>" --format mp3 --strict --json
 - Pass `--reference-audio "<local_recording>"` only when the user supplies a licensed local audio file.
 - If `rhythm_preflight == "blocked"`, inspect the MuseScore preflight log and affected tuplet measures (`TUPLET_SCOPE_REVIEW`), pack crops, and either propose a targeted tuplet patch or hand off to the user.
 - If `status == "playback_mismatch"` with `midi.playback_coverage`, `midi.playback_overlength`, or `midi.note_coverage`, inspect `midi_check.coverage` and `midi_check.failures`: fix spurious endings/repeats, multi-voice overflows, or silent voices and re-render.
-- If `suspect_measures_from_audio` is non-empty (from A2 acoustic comparison), run `score2audio pack "<job_dir>" --extra-measure <m1> ... --json` once to visually inspect those exact measures for register (`8va`) or missing-note errors, without ever copying notes blindly from the recording.
+- If `suspect_measures_from_audio` is non-empty (from A2 acoustic comparison), run `score2audio pack "<job_dir>" --extra-measure <m1> ... --extra-source audio_a2 --json` once to visually inspect those exact measures for register (`8va`) or missing-note errors, without ever copying notes blindly from the recording. For manual spot checks without A2 reference audio, omit `--extra-source` (defaults to `manual` -> `MANUAL_REVIEW_MEASURE`).
 
 ## Final Report Format to User
 Always state clearly:

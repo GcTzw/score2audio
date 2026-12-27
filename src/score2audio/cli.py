@@ -19,6 +19,7 @@ from score2audio.models import (
 from score2audio.pipeline import (
     apply_patch_to_job,
     audit_job,
+    diff_job,
     ingest_job,
     pack_job,
     panel_job,
@@ -183,12 +184,21 @@ def audit(
 @click.argument("job_dir", type=click.Path(path_type=Path))
 @click.option("--musescore", type=click.Path(path_type=Path), default=None)
 @click.option("--extra-measure", "extra_measures", type=int, multiple=True)
+@click.option(
+    "--extra-source",
+    "extra_source",
+    type=click.Choice(["manual", "audio_a2"]),
+    default="manual",
+    show_default=True,
+    help="Label source for --extra-measure items (manual vs audio_a2).",
+)
 @click.option("--zip", "create_zip", is_flag=True, help="Also create ai-review-pack.zip (no full PDF).")
 @click.option("--json", "as_json", is_flag=True)
 def pack(
     job_dir: Path,
     musescore: Path | None,
     extra_measures: tuple[int, ...],
+    extra_source: str,
     create_zip: bool,
     as_json: bool,
 ) -> None:
@@ -198,6 +208,7 @@ def pack(
         ws,
         musescore_exe=musescore,
         extra_suspect_measures=list(extra_measures) if extra_measures else None,
+        extra_measure_source=extra_source,  # type: ignore[arg-type]
         create_zip=create_zip,
     )
     payload = {
@@ -238,6 +249,43 @@ def apply_cmd(
     _emit(out, as_json)
     if rep.status == "rejected":
         sys.exit(ExitCode.INPUT_ERROR)
+
+
+@cli.command("diff")
+@click.argument("job_dir", type=click.Path(path_type=Path))
+@click.option("--from", "from_score", default=None, help="Before version (e.g. v001 or file path); defaults to previous version.")
+@click.option("--to", "to_score", default=None, help="After version (e.g. v002 or file path); defaults to active version.")
+@click.option("--before-midi", type=click.Path(path_type=Path), default=None, help="Optional before-patch MIDI for NoteOn pitch diff.")
+@click.option("--after-midi", type=click.Path(path_type=Path), default=None, help="Optional after-patch MIDI for NoteOn pitch diff.")
+@click.option("--panel", "build_panel", is_flag=True, help="Generate 3-way (source / before / after) HTML verification panel.")
+@click.option("--musescore", type=click.Path(path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True)
+def diff_cmd(
+    job_dir: Path,
+    from_score: str | None,
+    to_score: str | None,
+    before_midi: Path | None,
+    after_midi: Path | None,
+    build_panel: bool,
+    musescore: Path | None,
+    as_json: bool,
+) -> None:
+    """Compare two score versions (pitch/onset/duration diff + optional MIDI diff & 3-way HTML panel)."""
+    ws = JobWorkspace(job_dir)
+    diff_data, report_path, panel_path = diff_job(
+        ws,
+        from_score=from_score,
+        to_score=to_score,
+        before_midi=before_midi,
+        after_midi=after_midi,
+        build_panel=build_panel,
+        musescore_exe=musescore,
+    )
+    out = dict(diff_data)
+    out["report_path"] = str(report_path)
+    if panel_path is not None:
+        out["panel_path"] = str(panel_path)
+    _emit(out, as_json)
 
 
 @cli.command()

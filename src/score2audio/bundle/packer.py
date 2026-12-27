@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import tempfile
+from typing import Literal
 from xml.etree import ElementTree as ET
 import zipfile
 
@@ -97,10 +98,41 @@ _CODE_TO_ALLOWED_OPS: dict[str, list[AllowedPatchOp]] = {
     "UNPRINTED_DYNAMIC_OVERRIDE": ["set_dynamic"],
     "AUDIO_SUSPECT_MEASURE": [
         "set_note_pitch",
+        "set_note_duration",
+        "add_note_or_rest",
+        "remove_note_or_rest",
+        "replace_measure_voice",
+        "set_clef",
         "set_octave_shift",
         "set_tempo",
         "set_repeat_or_ending",
         "set_pedal",
+    ],
+    "MANUAL_REVIEW_MEASURE": [
+        "set_note_pitch",
+        "set_note_duration",
+        "add_note_or_rest",
+        "remove_note_or_rest",
+        "replace_measure_voice",
+        "set_clef",
+        "set_octave_shift",
+        "set_tempo",
+        "set_dynamic",
+        "set_pedal",
+        "set_articulation",
+        "set_repeat_or_ending",
+    ],
+    "CLEF_REGISTER_ANOMALY": [
+        "set_note_pitch",
+        "replace_measure_voice",
+        "set_clef",
+        "set_octave_shift",
+    ],
+    "STAFF_TEXTURE_DROP": [
+        "replace_measure_voice",
+        "add_note_or_rest",
+        "set_note_duration",
+        "set_note_pitch",
     ],
 }
 
@@ -244,6 +276,8 @@ def _render_musescore_crops(
     measure_count: int,
     ordinals: set[int],
     crops_dir: Path,
+    *,
+    crop_suffix: str = "rendered",
 ) -> dict[int, Path]:
     if not ordinals:
         return {}
@@ -304,7 +338,7 @@ def _render_musescore_crops(
                 sx, sy = geoms[p_idx]
                 x, y, w, h = (float(el.attrib[k]) * 100.0 / CROP_DPI for k in ("x", "y", "sx", "sy"))
                 box = CropBox(p_idx, x * sx, y * sy, (x + w) * sx, (y + h) * sy)
-                dest = crops_dir / f"m{ord_num:04d}-rendered.png"
+                dest = crops_dir / f"m{ord_num:04d}-{crop_suffix}.png"
                 with _open_image_safe(pngs[p_idx]) as im:
                     _save_framed_crop(
                         im,
@@ -341,11 +375,15 @@ def _read_zip_member_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo, max_byt
 
 
 def _extract_omr_sheet_boxes(sheet_xml: bytes, sheet_idx: int) -> list[CropBox]:
-    """Parse measure bounding boxes from one Audiveris sheet#N.xml file."""
+    """Parse measure bounding boxes from one Audiveris sheet#N.xml file.
+
+    Supports both legacy ``measure/bounds`` / ``measure/stack`` and Audiveris 5.x
+    ``system/stack`` with ``staff/lines/line/point`` vertical geometry.
+    """
     root = parse_xml_bytes_safe(sheet_xml)
-    boxes: list[CropBox] = []
+    systems_with_y: list[tuple[float, list[CropBox]]] = []
     for sys_el in root.iter("system"):
-        # Compute vertical span of the system from its staves or own bounds
+        # Compute vertical span of the system from its staves (staff/bounds or staff/[lines/]line/point) or own bounds
         y_vals: list[float] = []
         for staff_el in sys_el.iter("staff"):
             sb = staff_el.find("bounds")
@@ -357,8 +395,8 @@ def _extract_omr_sheet_boxes(sheet_xml: bytes, sheet_idx: int) -> list[CropBox]:
                         y_vals.extend([sy, sy + sh])
                 except (KeyError, ValueError):
                     pass
-            for line_el in staff_el.findall("line"):
-                for pt in line_el.findall("point"):
+            for line_el in staff_el.iter("line"):
+                for pt in line_el.iter("point"):
                     if "y" in pt.attrib:
                         try:
                             y_vals.append(float(pt.attrib["y"]))
@@ -411,7 +449,30 @@ def _extract_omr_sheet_boxes(sheet_xml: bytes, sheet_idx: int) -> list[CropBox]:
                         sys_measures.append(CropBox(sheet_idx, left, sys_y0, right, sys_y1))
                 except ValueError:
                     pass
-        sys_measures.sort(key=lambda b: b.x0)
+
+        # Audiveris 5.x stores measure horizontal spans as direct <stack left="..." right="..."/> children of <system>
+        if not sys_measures and sys_y1 > sys_y0:
+            stack_els = sys_el.findall("stack") or sys_el.findall(".//stack")
+            for stack in stack_els:
+                if stack.attrib.get("dummy", "").lower() == "true":
+                    continue
+                if "left" not in stack.attrib or "right" not in stack.attrib:
+                    continue
+                try:
+                    left = float(stack.attrib["left"])
+                    right = float(stack.attrib["right"])
+                    if right > left:
+                        sys_measures.append(CropBox(sheet_idx, left, sys_y0, right, sys_y1))
+                except ValueError:
+                    pass
+
+        if sys_measures:
+            sys_measures.sort(key=lambda b: b.x0)
+            systems_with_y.append((sys_y0, sys_measures))
+
+    systems_with_y.sort(key=lambda item: item[0])
+    boxes: list[CropBox] = []
+    for _, sys_measures in systems_with_y:
         boxes.extend(sys_measures)
     return boxes
 
@@ -503,8 +564,10 @@ def build_issue_bundle(
     pdf_path: Path | None = None,
     alt_score_path: Path | None = None,
     omr_archive_path: Path | None = None,
+    previous_score_path: Path | None = None,
     musescore_exe: str | Path | None = None,
     extra_suspect_measures: list[int] | None = None,
+    extra_measure_source: Literal["manual", "audio_a2"] = "manual",
     create_zip: bool = False,
 ) -> tuple[IssueBundleV1, Path, Path | None]:
     """Create a minimal-disclosure issue bundle containing only suspect measures and crops."""
@@ -523,15 +586,23 @@ def build_issue_bundle(
         for m_ord in sorted(set(extra_suspect_measures)):
             if 1 <= m_ord <= measure_count and m_ord not in existing_ords:
                 st = states[m_ord - 1]
+                if extra_measure_source == "audio_a2":
+                    issue_id = f"AUD-{next_idx:03d}"
+                    code = "AUDIO_SUSPECT_MEASURE"
+                    detail = f"A2 音訊比對標出第 {m_ord} 小節對應時段信心偏低或音域異常，請比對原譜複核。"
+                else:
+                    issue_id = f"MAN-{next_idx:03d}"
+                    code = "MANUAL_REVIEW_MEASURE"
+                    detail = f"手動指定第 {m_ord} 小節進行原譜與辨識渲染並排複核。"
                 all_issues.append(
                     Issue(
-                        issue_id=f"AUD-{next_idx:03d}",
-                        code="AUDIO_SUSPECT_MEASURE",
+                        issue_id=issue_id,
+                        code=code,
                         severity="warning",
                         measure=st.number,
                         measure_ordinal=m_ord,
                         page=st.page,
-                        detail=f"A2 音訊比對標出第 {m_ord} 小節對應時段信心偏低或音域異常，請比對原譜複核。",
+                        detail=detail,
                     )
                 )
                 next_idx += 1
@@ -544,6 +615,21 @@ def build_issue_bundle(
     if source_boxes is None and omr_archive_path is not None:
         omr_source_crops = _render_omr_source_crops(omr_archive_path, measure_count, target_ordinals, crops_dir)
     rendered_crops = _render_musescore_crops(musescore_exe, score_path, measure_count, target_ordinals, crops_dir)
+    previous_rendered_crops: dict[int, Path] = {}
+    if previous_score_path is not None and previous_score_path.is_file():
+        try:
+            _, _, prev_count = read_score_file(previous_score_path)
+            if prev_count == measure_count:
+                previous_rendered_crops = _render_musescore_crops(
+                    musescore_exe,
+                    previous_score_path,
+                    prev_count,
+                    target_ordinals,
+                    crops_dir,
+                    crop_suffix="before",
+                )
+        except Exception:
+            previous_rendered_crops = {}
 
     items: list[IssueBundleItem] = []
     for idx, issue in enumerate(all_issues, 1):
@@ -553,6 +639,7 @@ def build_issue_bundle(
         ctx: dict = {}
         alt_events: list[dict] = []
         src_crop_rel: str | None = None
+        prev_ren_crop_rel: str | None = None
         ren_crop_rel: str | None = None
         crop_note: str | None = None
 
@@ -584,6 +671,8 @@ def build_issue_bundle(
             else:
                 crop_note = "缺少原譜局部裁圖（未取得向量 PDF 小節幾何或 Audiveris .omr 座標）；請以 MusicXML 片段與原譜紙本/PDF 對照。"
 
+            if m_ord in previous_rendered_crops:
+                prev_ren_crop_rel = previous_rendered_crops[m_ord].relative_to(out_dir).as_posix()
             if m_ord in rendered_crops:
                 ren_crop_rel = rendered_crops[m_ord].relative_to(out_dir).as_posix()
 
@@ -610,6 +699,7 @@ def build_issue_bundle(
                 measure_label=issue.measure,
                 detail=issue.detail,
                 source_crop_path=src_crop_rel,
+                previous_rendered_crop_path=prev_ren_crop_rel,
                 rendered_crop_path=ren_crop_rel,
                 crop_status=crop_status,  # type: ignore[arg-type]
                 crop_note=effective_note,

@@ -54,12 +54,20 @@ def build_offline_panel(
     bundle_dir: Path,
     out_html: Path,
     proposed_patch: ScorePatchV1 | None = None,
+    diff_report: dict | None = None,
 ) -> Path:
     """Render a standalone offline HTML panel with side-by-side crops and AI patch approve/reject UI."""
     resolved_bundle_dir = Path(bundle_dir).resolve()
+    diff_by_measure: dict[int, dict] = {}
+    if isinstance(diff_report, dict) and isinstance(diff_report.get("measures"), list):
+        for entry in diff_report["measures"]:
+            if isinstance(entry, dict) and isinstance(entry.get("measure_ordinal"), int):
+                diff_by_measure[entry["measure_ordinal"]] = entry
+
     items_payload = []
     for item in bundle.items:
         src_path = _resolve_crop_path(resolved_bundle_dir, item.source_crop_path)
+        prev_ren_path = _resolve_crop_path(resolved_bundle_dir, item.previous_rendered_crop_path)
         ren_path = _resolve_crop_path(resolved_bundle_dir, item.rendered_crop_path)
         items_payload.append(
             {
@@ -71,10 +79,12 @@ def build_offline_panel(
                 "measureLabel": item.measure_label,
                 "detail": item.detail,
                 "sourceImage": _img_data_uri(src_path),
+                "previousRenderedImage": _img_data_uri(prev_ren_path),
                 "renderedImage": _img_data_uri(ren_path),
                 "cropNote": item.crop_note,
                 "context": item.context_summary,
                 "allowedOps": item.allowed_ops,
+                "measureDiff": diff_by_measure.get(item.measure_ordinal) if item.measure_ordinal else None,
             }
         )
 
@@ -84,6 +94,7 @@ def build_offline_panel(
         "bindings": bundle.bindings.model_dump(mode="json"),
         "items": items_payload,
         "proposedPatch": patch_payload,
+        "diffSummary": diff_report.get("summary") if isinstance(diff_report, dict) else None,
     }
     safe_json = _safe_json_for_script(payload)
 
@@ -103,7 +114,8 @@ def build_offline_panel(
   .badge { display:inline-block; font-size:11px; padding:2px 7px; border-radius:999px; background:#e7f3f1; color:var(--accent); font-weight:600; margin-right:6px; }
   .badge.warn { background:#fef3c7; color:var(--warn); }
   .grid-2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-top:12px; }
-  @media (max-width:860px) { .grid-2 { grid-template-columns:1fr; } }
+  .grid-3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:14px; margin-top:12px; }
+  @media (max-width:860px) { .grid-2, .grid-3 { grid-template-columns:1fr; } }
   .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; margin-bottom:14px; }
   .card h2, .card h3 { margin-top:0; }
   .muted { color:var(--muted); }
@@ -190,11 +202,24 @@ function renderDetail() {{
   const infoCard = el("div", "card");
   infoCard.appendChild(el("h2", "", `${{it.issueId}} · ${{it.code}}（第 ${{it.measureLabel}} 小節）`));
   infoCard.appendChild(el("p", "", it.detail));
-  const grid = el("div", "grid-2");
+  const hasBefore = isSafePngDataUri(it.previousRenderedImage);
+  const grid = el("div", hasBefore ? "grid-3" : "grid-2");
   grid.appendChild(renderCropColumn("原譜局部裁圖", it.sourceImage, it.cropNote || "未提供原譜裁圖"));
-  grid.appendChild(renderCropColumn("MuseScore 辨識渲染", it.renderedImage, "未提供辨識渲染裁圖"));
+  if (hasBefore) {{
+    grid.appendChild(renderCropColumn("修補前 MuseScore 渲染", it.previousRenderedImage, "未提供修補前裁圖"));
+    grid.appendChild(renderCropColumn("修補後 MuseScore 渲染", it.renderedImage, "未提供修補後裁圖"));
+  }} else {{
+    grid.appendChild(renderCropColumn("MuseScore 辨識渲染", it.renderedImage, "未提供辨識渲染裁圖"));
+  }}
   infoCard.appendChild(grid);
   pane.appendChild(infoCard);
+
+  if (it.measureDiff) {{
+    const diffCard = el("div", "card");
+    diffCard.appendChild(el("h3", "", "修補前後音高與起音差異（Pitch / Onset Diff）"));
+    diffCard.appendChild(el("pre", "", JSON.stringify(it.measureDiff, null, 2)));
+    pane.appendChild(diffCard);
+  }}
 
   const ops = (DATA.proposedPatch && Array.isArray(DATA.proposedPatch.operations) ? DATA.proposedPatch.operations : []).filter(
     o => o && (o.issue_id === it.issueId || (o.target && o.target.measure === it.measureOrdinal))

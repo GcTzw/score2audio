@@ -227,6 +227,9 @@ class PatchApplyReport(BaseModel):
     deferred_operation_ids: list[str] = Field(default_factory=list)
     questions_for_human: list[HumanQuestion] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
+    diff_report: str | None = None
+    changed_measures: list[int] = Field(default_factory=list)
+    diff_summary: dict[str, Any] | None = None
 
 
 # --- Issue Bundle for AI Visual Inspection (score2audio-bundle-v1) ---
@@ -243,6 +246,7 @@ class IssueBundleItem(BaseModel):
     measure_label: str = "-"
     detail: str
     source_crop_path: str | None = None
+    previous_rendered_crop_path: str | None = None
     rendered_crop_path: str | None = None
     crop_status: Literal["ok", "partial", "unavailable"] = "unavailable"
     crop_note: str | None = None

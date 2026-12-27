@@ -1047,12 +1047,16 @@ class _GuiRequestHandler(BaseHTTPRequestHandler):
                         if item not in cleaned_m:
                             cleaned_m.append(item)
                     extra_measures = cleaned_m or None
+                raw_source = str(body.get("extra_measure_source") or "manual").strip()
+                if raw_source not in ("manual", "audio_a2"):
+                    raise Score2AudioError(ExitCode.INPUT_ERROR, "extra_measure_source 須為 manual 或 audio_a2。")
 
                 def _run_pack(task: BackgroundTask) -> dict[str, Any]:
                     task.message = "正在產生原譜與 MuseScore 並排裁圖與 AI 檢核包..."
                     pack_job(
                         ws,
                         extra_suspect_measures=extra_measures,
+                        extra_measure_source=raw_source,
                         musescore_exe=state.musescore_exe,
                         create_zip=True,
                     )

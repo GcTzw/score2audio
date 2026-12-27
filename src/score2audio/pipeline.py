@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import shutil
 import time
+from typing import Literal
 
 from score2audio.adapters.ffmpeg import FFmpegAdapter
 from score2audio.adapters.musescore import MuseScoreAdapter, validate_audio_file, validate_midi_file
@@ -17,6 +18,7 @@ from score2audio.audit.rules import (
     assign_issue_ids,
     inspect_measure_duration_overflows,
     inspect_quality,
+    inspect_register_and_texture,
     inspect_repeats_and_endings,
     inspect_rhythm,
 )
@@ -42,6 +44,7 @@ from score2audio.verify.midi_oracle import (
     source_expression_issues,
     summarize_midi,
 )
+from score2audio.verify.score_diff import diff_scores
 from score2audio.workspace import (
     JobWorkspace,
     read_json_limited,
@@ -170,6 +173,7 @@ def audit_job(
     issues = list(q_res.issues)
     issues.extend(inspect_repeats_and_endings(root, ns))
     issues.extend(inspect_measure_duration_overflows(root, ns))
+    issues.extend(inspect_register_and_texture(root, ns))
 
     alt_path = Path(compare_score) if compare_score else ws.resolve_internal(manifest.alt_musicxml)
     alt_compared = False
@@ -222,6 +226,8 @@ def pack_job(
     *,
     musescore_exe: str | Path | None = None,
     extra_suspect_measures: list[int] | None = None,
+    extra_measure_source: Literal["manual", "audio_a2"] = "manual",
+    previous_score_path: Path | None = None,
     create_zip: bool = False,
 ) -> tuple[IssueBundleV1, Path, Path | None]:
     """Stage 3: Build minimal-disclosure issue bundle (measure crops + XML snippets)."""
@@ -249,8 +255,10 @@ def pack_job(
         pdf_path=ws.resolve_rel(manifest.pdf_path, allow_external=True),
         alt_score_path=ws.resolve_internal(manifest.alt_musicxml),
         omr_archive_path=_find_omr_archive(ws),
+        previous_score_path=previous_score_path,
         musescore_exe=musescore_exe,
         extra_suspect_measures=extra_suspect_measures,
+        extra_measure_source=extra_measure_source,
         create_zip=create_zip,
     )
     manifest.latest_bundle = str(bundle_path.relative_to(ws.root))
@@ -293,6 +301,11 @@ def apply_patch_to_job(
         out_path, out_sha = ws.save_version(manifest, new_bytes, label=f"patched-r{round_num:03d}")
         apply_report.output_musicxml = str(out_path.relative_to(ws.root))
         apply_report.output_musicxml_sha256 = out_sha
+        diff_data = diff_scores(score_path, out_path)
+        diff_out = write_json_atomic(ws.patches_dir / f"patch-r{round_num:03d}-diff.json", diff_data)
+        apply_report.diff_report = str(diff_out.relative_to(ws.root))
+        apply_report.changed_measures = list(diff_data["changed_measures"])
+        apply_report.diff_summary = dict(diff_data["summary"])
         manifest.ai_patch_rounds = round_num
         manifest.state = (
             "NEEDS_HUMAN_REVIEW"
@@ -305,6 +318,101 @@ def apply_patch_to_job(
     report_path = write_json_atomic(ws.patches_dir / f"patch-r{round_num:03d}-report.json", apply_report)
     ws.save_manifest(manifest)
     return apply_report, report_path
+
+
+def _resolve_version_spec(ws: JobWorkspace, spec: str | Path | None) -> Path | None:
+    if spec is None:
+        return None
+    raw = str(spec).strip()
+    if not raw:
+        return None
+    # Allow shorthand version specifiers like "1", "v1", "v001"
+    stripped = raw.lower().lstrip("v")
+    if stripped.isdigit():
+        ver_num = int(stripped)
+        matches = sorted(ws.versions_dir.glob(f"v{ver_num:03d}-*.musicxml"))
+        if matches:
+            return matches[0]
+        raise Score2AudioError(ExitCode.INPUT_ERROR, f"找不到版本 v{ver_num:03d} 的樂譜檔案。")
+    p = Path(raw)
+    if p.is_file():
+        return p.resolve()
+    internal = ws.resolve_internal(raw)
+    if internal is not None and internal.is_file():
+        return internal
+    raise Score2AudioError(ExitCode.INPUT_ERROR, f"找不到指定的比對樂譜：{spec}")
+
+
+def diff_job(
+    ws: JobWorkspace,
+    *,
+    from_score: str | Path | None = None,
+    to_score: str | Path | None = None,
+    before_midi: Path | None = None,
+    after_midi: Path | None = None,
+    build_panel: bool = False,
+    musescore_exe: str | Path | None = None,
+) -> tuple[dict, Path, Path | None]:
+    """Compare two score versions (default: previous version -> active) with optional MIDI diff & 3-way HTML panel."""
+    manifest = ws.load_manifest()
+    to_path = _resolve_version_spec(ws, to_score) if to_score is not None else ws.resolve_internal(manifest.active_musicxml)
+    if to_path is None or not to_path.is_file():
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "工作目錄沒有有效的目標 MusicXML。")
+
+    if from_score is not None:
+        from_path = _resolve_version_spec(ws, from_score)
+    else:
+        versions = sorted(ws.versions_dir.glob("v[0-9][0-9][0-9]-*.musicxml"))
+        prev_candidates = [v for v in versions if v.resolve() != to_path.resolve()]
+        if prev_candidates:
+            from_path = prev_candidates[-1]
+        else:
+            from_path = ws.resolve_internal(manifest.recognized_musicxml)
+    if from_path is None or not from_path.is_file():
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "找不到可供比對的前一版本 MusicXML。")
+
+    diff_data = diff_scores(
+        from_path,
+        to_path,
+        before_midi=before_midi,
+        after_midi=after_midi,
+    )
+    out_path = write_json_atomic(ws.audits_dir / f"diff-v{manifest.version:03d}.json", diff_data)
+
+    panel_path: Path | None = None
+    if build_panel and diff_data["changed_measures"]:
+        pdf_path = ws.resolve_rel(manifest.pdf_path, allow_external=True)
+        empty_audit = AuditReport(
+            score_path=str(to_path),
+            score_sha256=sha256_file(to_path),
+            pdf_sha256=sha256_file(pdf_path) if (pdf_path and pdf_path.is_file()) else None,
+            reference_sha256=manifest.reference_sha256,
+            measure_count=diff_data["after_measure_count"],
+        )
+        bundle_dir = ws.bundles_dir / f"diff-v{manifest.version:03d}-{int(time.time())}"
+        bundle, bundle_path, _ = build_issue_bundle(
+            job_id=manifest.job_id,
+            score_path=to_path,
+            audit_report=empty_audit,
+            audit_report_sha256=sha256_file(out_path),
+            out_dir=bundle_dir,
+            pdf_path=pdf_path,
+            alt_score_path=ws.resolve_internal(manifest.alt_musicxml),
+            omr_archive_path=_find_omr_archive(ws),
+            previous_score_path=from_path,
+            musescore_exe=musescore_exe,
+            extra_suspect_measures=diff_data["changed_measures"],
+            extra_measure_source="manual",
+            create_zip=False,
+        )
+        panel_path = build_offline_panel(
+            bundle=bundle,
+            bundle_dir=bundle_path.parent,
+            out_html=ws.root / f"diff-review-v{manifest.version:03d}.html",
+            diff_report=diff_data,
+        )
+
+    return diff_data, out_path, panel_path
 
 
 def semantics_job(ws: JobWorkspace) -> tuple[SemanticsSummary, Path]:

@@ -107,14 +107,42 @@ def create_server(*, allowed_root: Path | None = None):
         return out
 
     @mcp.tool()
-    def score2audio_pack(job_dir: str, extra_suspect_measures: list[int] | None = None) -> dict:
+    def score2audio_pack(
+        job_dir: str,
+        extra_suspect_measures: list[int] | None = None,
+        extra_measure_source: str = "manual",
+    ) -> dict:
         """Stage 3: Create minimal-disclosure suspect measure crops and XML snippets."""
+        src = extra_measure_source if extra_measure_source in ("manual", "audio_a2") else "manual"
         bundle, bundle_path, _ = pack_job(
             JobWorkspace(_p(job_dir)),
             extra_suspect_measures=extra_suspect_measures,
+            extra_measure_source=src,  # type: ignore[arg-type]
         )
         out = bundle.model_dump(mode="json")
         out["bundle_path"] = str(bundle_path)
+        return out
+
+    @mcp.tool()
+    def score2audio_diff(
+        job_dir: str,
+        from_version: str | None = None,
+        to_version: str | None = None,
+        build_panel: bool = False,
+    ) -> dict:
+        """Compare two score versions (pitch/onset/duration deltas + optional 3-way HTML panel)."""
+        from score2audio.pipeline import diff_job
+
+        diff_data, report_path, panel_path = diff_job(
+            JobWorkspace(_p(job_dir)),
+            from_score=from_version,
+            to_score=to_version,
+            build_panel=build_panel,
+        )
+        out = dict(diff_data)
+        out["report_path"] = str(report_path)
+        if panel_path is not None:
+            out["panel_path"] = str(panel_path)
         return out
 
     @mcp.tool()
