@@ -5,12 +5,16 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 import json
+import math
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from score2audio.models import Issue
 from score2audio.workspace import _reject_json_constant, sha256_file
 from score2audio.xml_score import (
+    _STEP_TO_SEMITONE,
+    _safe_int_duration,
+    _safe_positive_divisions,
     get_measures,
     iter_measure_states,
     split_ns,
@@ -359,6 +363,294 @@ def inspect_repeats_and_endings(root: ET.Element, ns: str) -> list[Issue]:
             "unclosed_eof",
             f"第 {o_ord} 個小節（印刷 {o_lbl}）開啟的第 {o_num} 房直到曲末皆未閉合。",
         )
+
+    return issues
+
+
+_MIDI_NOTE_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+
+
+def _midi_to_name(midi: int) -> str:
+    return f"{_MIDI_NOTE_NAMES[midi % 12]}{(midi // 12) - 1}"
+
+
+def _median_float(values: list[int]) -> float:
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return float(ordered[mid])
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def _clef_label(sign: str, line: int) -> str:
+    if sign == "G" and line == 2:
+        return "高音譜號（G2）"
+    if sign == "F" and line == 4:
+        return "低音譜號（F4）"
+    return f"{sign}{line} 譜號"
+
+
+def inspect_register_and_texture(root: ET.Element, ns: str) -> list[Issue]:
+    """Detect extreme clef/register shifts (CLEF_REGISTER_ANOMALY) and isolated accompaniment drops (STAFF_TEXTURE_DROP)."""
+    states = iter_measure_states(root, ns)
+    if not states:
+        return []
+
+    issues: list[Issue] = []
+    flagged_register: set[tuple[int, str]] = set()
+    # Active clef per staff: (sign, line, clef_octave_change)
+    active_clefs: dict[str, tuple[str, int, int]] = {"1": ("G", 2, 0), "2": ("F", 4, 0)}
+    # Active octave-shift semitone offset applied to sounding -> written pitch per (staff, shift_number)
+    active_oct_shifts: dict[tuple[str, str], int] = {}
+
+    # Per-measure summary for cross-measure comparisons
+    measure_records: list[dict] = []
+    all_staves_seen: set[str] = set()
+
+    for st in states:
+        div = max(1, st.divisions)
+        t = Fraction(0)
+        prev_t = Fraction(0)
+        clef_changed_staffs: set[str] = set()
+        has_time_or_key_change = False
+        has_structural_break = st.implicit or st.number == "0"
+        if st.element.find(f".//{ns}fermata") is not None:
+            has_structural_break = True
+        for bl in st.element.findall(ns + "barline"):
+            if bl.find(ns + "repeat") is not None or bl.find(ns + "ending") is not None:
+                has_structural_break = True
+            bs = (bl.findtext(ns + "bar-style") or "").strip().lower()
+            if bs in ("light-light", "light-heavy", "heavy-light", "heavy-heavy"):
+                has_structural_break = True
+
+        # Per-staff collected note info: list of (written_midi, sounding_midi, onset, duration, clef_sign, clef_line)
+        staff_notes: dict[str, list[tuple[int, int, Fraction, Fraction, str, int]]] = {}
+
+        for child in st.element:
+            _, local = split_ns(child.tag)
+            if local == "attributes":
+                d_val = _safe_positive_divisions(child.findtext(ns + "divisions"))
+                if d_val is not None:
+                    div = d_val
+                if st.ordinal > 1 and (child.find(ns + "time") is not None or child.find(ns + "key") is not None):
+                    has_time_or_key_change = True
+                for clef_el in child.findall(ns + "clef"):
+                    c_staff = clef_el.attrib.get("number") or "1"
+                    sign = (clef_el.findtext(ns + "sign") or "").strip().upper()
+                    line_txt = (clef_el.findtext(ns + "line") or "").strip()
+                    if sign and line_txt.isdigit():
+                        oct_chg = 0
+                        oc_txt = (clef_el.findtext(ns + "clef-octave-change") or "").strip()
+                        if oc_txt:
+                            try:
+                                oct_chg = int(oc_txt)
+                            except ValueError:
+                                oct_chg = 0
+                        prev_clef = active_clefs.get(c_staff)
+                        new_clef = (sign, int(line_txt), oct_chg)
+                        if st.ordinal > 1 and prev_clef != new_clef:
+                            clef_changed_staffs.add(c_staff)
+                        active_clefs[c_staff] = new_clef
+            elif local == "direction":
+                d_staff = child.findtext(ns + "staff") or "1"
+                for dt in child.findall(ns + "direction-type"):
+                    for shift in dt.findall(ns + "octave-shift"):
+                        s_key = (d_staff, shift.attrib.get("number", "1"))
+                        s_type = (shift.attrib.get("type") or "").strip().lower()
+                        try:
+                            size = int(shift.attrib.get("size", "8"))
+                        except ValueError:
+                            size = 8
+                        octaves = 2 if size >= 15 else 1
+                        if s_type == "down":
+                            # 8va: written lower than sounding
+                            active_oct_shifts[s_key] = -12 * octaves
+                        elif s_type == "up":
+                            # 8vb: written higher than sounding
+                            active_oct_shifts[s_key] = 12 * octaves
+                        elif s_type == "stop":
+                            active_oct_shifts.pop(s_key, None)
+            elif local == "backup":
+                dur = _safe_int_duration(child.findtext(ns + "duration"))
+                t -= Fraction(dur, div)
+            elif local == "forward":
+                dur = _safe_int_duration(child.findtext(ns + "duration"))
+                t += Fraction(dur, div)
+            elif local == "note":
+                is_chord = child.find(ns + "chord") is not None
+                is_grace = child.find(ns + "grace") is not None
+                dur_val = _safe_int_duration(child.findtext(ns + "duration"))
+                dur_q = Fraction(dur_val, div) if not is_grace else Fraction(0)
+                onset = prev_t if is_chord else t
+                staff = child.findtext(ns + "staff") or "1"
+                all_staves_seen.add(staff)
+
+                if not is_grace and child.attrib.get("print-object") != "no":
+                    pitch_el = child.find(ns + "pitch")
+                    if pitch_el is not None:
+                        step = (pitch_el.findtext(ns + "step") or "").strip().upper()
+                        oct_txt = pitch_el.findtext(ns + "octave")
+                        alter_txt = pitch_el.findtext(ns + "alter")
+                        alter = 0
+                        if alter_txt:
+                            try:
+                                af = float(alter_txt)
+                                alter = int(round(af)) if math.isfinite(af) else 0
+                            except ValueError:
+                                alter = 0
+                        if step in _STEP_TO_SEMITONE and oct_txt is not None:
+                            try:
+                                octave = int(oct_txt)
+                            except ValueError:
+                                octave = None
+                            if octave is not None:
+                                sounding_midi = 12 * (octave + 1) + _STEP_TO_SEMITONE[step] + alter
+                                c_sign, c_line, c_oct = active_clefs.get(
+                                    staff, ("F", 4, 0) if staff == "2" else ("G", 2, 0)
+                                )
+                                oct_delta = sum(
+                                    delta for (s_id, _), delta in active_oct_shifts.items() if s_id == staff
+                                )
+                                written_midi = sounding_midi - (12 * c_oct) + oct_delta
+                                staff_notes.setdefault(staff, []).append(
+                                    (written_midi, sounding_midi, onset, dur_q, c_sign, c_line)
+                                )
+                if not is_chord:
+                    prev_t = t
+                    if not is_grace:
+                        t += dur_q
+
+        # Check 1A: Extreme written ledger lines for the active clef
+        staff_stats: dict[str, dict] = {}
+        for staff, entries in sorted(staff_notes.items()):
+            extreme: list[tuple[int, str, int]] = []
+            for written_midi, sounding_midi, _onset, _dur, c_sign, c_line in entries:
+                if c_sign == "F" and c_line == 4 and (written_midi >= 72 or written_midi <= 26):
+                    extreme.append((sounding_midi, c_sign, c_line))
+                elif c_sign == "G" and c_line == 2 and (written_midi <= 48 or written_midi >= 96):
+                    extreme.append((sounding_midi, c_sign, c_line))
+            if extreme and (st.ordinal, staff) not in flagged_register:
+                flagged_register.add((st.ordinal, staff))
+                lo_m = min(x[0] for x in extreme)
+                hi_m = max(x[0] for x in extreme)
+                c_sign, c_line = extreme[0][1], extreme[0][2]
+                span_str = _midi_to_name(lo_m) if lo_m == hi_m else f"{_midi_to_name(lo_m)}–{_midi_to_name(hi_m)}"
+                issues.append(
+                    Issue(
+                        code="CLEF_REGISTER_ANOMALY",
+                        severity="warning",
+                        measure=st.number,
+                        measure_ordinal=st.ordinal,
+                        page=st.page,
+                        staff=staff,
+                        detail=(
+                            f"第 {st.ordinal} 個小節（印刷 {st.number}）譜表 {staff} 在{_clef_label(c_sign, c_line)}下"
+                            f"出現 {len(extreme)} 個極端加線音符（{span_str}，MIDI {lo_m}–{hi_m}）；"
+                            "疑似譜號漏辨或音域偏移（如誤升高/降八度），請對照原譜複核。"
+                        ),
+                    )
+                )
+
+            written_list = [x[0] for x in entries]
+            onsets = {x[2] for x in entries}
+            max_dur = max((x[3] for x in entries), default=Fraction(0))
+            staff_stats[staff] = {
+                "median": _median_float(written_list),
+                "note_count": len(entries),
+                "distinct_onsets": len(onsets),
+                "max_dur": max_dur,
+            }
+
+        measure_records.append(
+            {
+                "state": st,
+                "clef_changed": clef_changed_staffs,
+                "has_structural_break": has_structural_break or has_time_or_key_change,
+                "staff_stats": staff_stats,
+            }
+        )
+
+    # Check 1B: Abrupt isolated single-measure register jump (>= 14 semitones spike vs both neighbors)
+    n_bars = len(measure_records)
+    for idx in range(1, n_bars - 1):
+        rec_prev = measure_records[idx - 1]
+        rec_cur = measure_records[idx]
+        rec_next = measure_records[idx + 1]
+        st = rec_cur["state"]
+        for staff, cur_stat in sorted(rec_cur["staff_stats"].items()):
+            if (st.ordinal, staff) in flagged_register:
+                continue
+            if staff in rec_cur["clef_changed"] or staff in rec_next["clef_changed"]:
+                continue
+            prev_stat = rec_prev["staff_stats"].get(staff)
+            next_stat = rec_next["staff_stats"].get(staff)
+            if not prev_stat or not next_stat:
+                continue
+            if cur_stat["note_count"] < 2 or prev_stat["note_count"] < 2 or next_stat["note_count"] < 2:
+                continue
+            d_prev = cur_stat["median"] - prev_stat["median"]
+            d_next = cur_stat["median"] - next_stat["median"]
+            if (d_prev >= 14.0 and d_next >= 14.0) or (d_prev <= -14.0 and d_next <= -14.0):
+                flagged_register.add((st.ordinal, staff))
+                direction = "偏高" if d_prev > 0 else "偏低"
+                delta_min = int(round(min(abs(d_prev), abs(d_next))))
+                issues.append(
+                    Issue(
+                        code="CLEF_REGISTER_ANOMALY",
+                        severity="warning",
+                        measure=st.number,
+                        measure_ordinal=st.ordinal,
+                        page=st.page,
+                        staff=staff,
+                        detail=(
+                            f"第 {st.ordinal} 個小節（印刷 {st.number}）譜表 {staff} 無換譜號，"
+                            f"但中位音高較前後相鄰小節突然{direction}約 {delta_min} 半音；"
+                            "疑似音域偏移或譜號誤辨，請對照原譜複核。"
+                        ),
+                    )
+                )
+
+    # Check 2: Isolated accompaniment texture drop (e.g., busy inner accompaniment voice omitted in one bar)
+    if len(all_staves_seen) >= 2 and n_bars >= 3:
+        for idx in range(1, n_bars - 1):
+            rec_prev = measure_records[idx - 1]
+            rec_cur = measure_records[idx]
+            rec_next = measure_records[idx + 1]
+            if rec_cur["has_structural_break"]:
+                continue
+            st = rec_cur["state"]
+            half_bar = st.expected_quarters / 2
+            for staff, cur_stat in sorted(rec_cur["staff_stats"].items()):
+                if cur_stat["distinct_onsets"] != 1 or cur_stat["max_dur"] < half_bar:
+                    continue
+                prev_stat = rec_prev["staff_stats"].get(staff)
+                next_stat = rec_next["staff_stats"].get(staff)
+                if not prev_stat or not next_stat:
+                    continue
+                if prev_stat["distinct_onsets"] < 6 or next_stat["distinct_onsets"] < 6:
+                    continue
+                other_active = any(
+                    o_staff != staff and o_stat["distinct_onsets"] >= 3
+                    for o_staff, o_stat in rec_cur["staff_stats"].items()
+                )
+                if not other_active:
+                    continue
+                issues.append(
+                    Issue(
+                        code="STAFF_TEXTURE_DROP",
+                        severity="advisory",
+                        measure=st.number,
+                        measure_ordinal=st.ordinal,
+                        page=st.page,
+                        staff=staff,
+                        detail=(
+                            f"第 {st.ordinal} 個小節（印刷 {st.number}）譜表 {staff} 驟降為單一長音"
+                            f"（前後小節分別為 {prev_stat['distinct_onsets']} / {next_stat['distinct_onsets']} 個起音），"
+                            "但另一譜表仍持續行進；疑似整層內聲部伴奏漏辨，請目視對照原譜確認。"
+                        ),
+                    )
+                )
 
     return issues
 

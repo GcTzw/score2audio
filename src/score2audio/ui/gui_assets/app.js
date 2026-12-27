@@ -533,7 +533,7 @@
       }
       const btnRepack = el("button", "btn secondary sm", "針對這些小節補切雙邊裁圖");
       btnRepack.type = "button";
-      btnRepack.addEventListener("click", () => handlePack(suspects));
+      btnRepack.addEventListener("click", () => handlePack(suspects, "audio_a2"));
       chipRow.appendChild(btnRepack);
     } else {
       chipRow.appendChild(el("span", "muted", "未偵測到明顯的音域偏移或覆蓋缺口小節。"));
@@ -630,11 +630,11 @@
     }
   }
 
-  async function handlePack(extraMeasures = null) {
+  async function handlePack(extraMeasures = null, extraSource = "manual") {
     if (!state.activeJobId || state.busy) return;
     try {
       const payload = Array.isArray(extraMeasures) && extraMeasures.length
-        ? { extra_suspect_measures: extraMeasures }
+        ? { extra_suspect_measures: extraMeasures, extra_measure_source: extraSource }
         : {};
       const task = await apiPostJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/pack`, payload);
       const detail = await pollTask(task.task_id);

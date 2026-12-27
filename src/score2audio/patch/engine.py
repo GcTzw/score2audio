@@ -76,6 +76,125 @@ def _parse_pitch_token(token: str) -> tuple[str, int, int]:
     return step, alter, octave
 
 
+_VALID_BEAM_VALUES = frozenset({"begin", "continue", "end", "forward hook", "backward hook"})
+_VALID_STEM_VALUES = frozenset({"up", "down", "none", "double"})
+_BEAM_LEVELS_BY_TYPE = {"eighth": 1, "16th": 2, "32nd": 3, "64th": 4}
+
+
+def _parse_explicit_beams(spec: dict[str, Any], ev_idx: int) -> list[str] | None:
+    """Parse optional explicit beam specification ('begin', 'begin,begin', ['begin','end'], or 'none')."""
+    if "beams" in spec:
+        raw = spec["beams"]
+    elif "beam" in spec:
+        raw = spec["beam"]
+    else:
+        return None
+    if raw is None:
+        return None
+    if raw is False:
+        return []
+    if isinstance(raw, str):
+        stripped = raw.strip().lower()
+        if not stripped or stripped == "none":
+            return []
+        tokens = [tok.strip().lower() for tok in stripped.split(",") if tok.strip()]
+    elif isinstance(raw, list):
+        tokens = [str(tok).strip().lower() for tok in raw if str(tok).strip()]
+    else:
+        raise ValueError(f"after.events[{ev_idx}].beam 格式無效。")
+    if len(tokens) > 4:
+        raise ValueError(f"after.events[{ev_idx}].beam 最多支援 4 層連桿。")
+    for tok in tokens:
+        if tok not in _VALID_BEAM_VALUES:
+            raise ValueError(f"after.events[{ev_idx}] 含不支援的連桿值：{tok}")
+    return tokens
+
+
+def _compute_auto_beams(
+    events_meta: list[dict[str, Any]],
+    *,
+    beats: int,
+    beat_type: int,
+) -> list[list[str]]:
+    """Compute meter-aware MusicXML beam levels for consecutive short notes within each beat group."""
+    result: list[list[str]] = [[] for _ in events_meta]
+    if beat_type == 8 and beats >= 6 and beats % 3 == 0:
+        group_len = Fraction(3, 2)  # Compound meter (6/8, 9/8, 12/8): dotted-quarter beat groups
+    elif beat_type > 0:
+        group_len = Fraction(4, beat_type)
+    else:
+        group_len = Fraction(1)
+
+    runs: list[list[int]] = []
+    cur_run: list[int] = []
+    cur_group_idx: int | None = None
+
+    for idx, meta in enumerate(events_meta):
+        if meta["is_rest"] or meta["explicit_beams"] is not None:
+            if cur_run:
+                runs.append(cur_run)
+                cur_run = []
+                cur_group_idx = None
+            continue
+        max_lvl = _BEAM_LEVELS_BY_TYPE.get(meta["note_type"] or "", 0)
+        onset: Fraction = meta["onset"]
+        dur: Fraction = meta["dur"]
+        g_idx = int(onset // group_len)
+        fits_group = (onset + dur) <= (g_idx + 1) * group_len
+        if max_lvl <= 0 or not fits_group:
+            if cur_run:
+                runs.append(cur_run)
+                cur_run = []
+                cur_group_idx = None
+            continue
+
+        if cur_run:
+            prev = events_meta[cur_run[-1]]
+            contiguous = (prev["onset"] + prev["dur"] == onset) and (prev["staff"] == meta["staff"])
+            if contiguous and g_idx == cur_group_idx:
+                cur_run.append(idx)
+            else:
+                runs.append(cur_run)
+                cur_run = [idx]
+                cur_group_idx = g_idx
+        else:
+            cur_run = [idx]
+            cur_group_idx = g_idx
+
+    if cur_run:
+        runs.append(cur_run)
+
+    for run in runs:
+        if len(run) < 2:
+            continue
+        levels_in_run = [_BEAM_LEVELS_BY_TYPE[events_meta[i]["note_type"]] for i in run]
+        for pos, ev_idx in enumerate(run):
+            my_lvl = levels_in_run[pos]
+            beams: list[str] = []
+            # Level 1 spans the entire run
+            if pos == 0:
+                beams.append("begin")
+            elif pos == len(run) - 1:
+                beams.append("end")
+            else:
+                beams.append("continue")
+            # Levels 2..my_lvl (16th / 32nd / 64th)
+            for lvl in range(2, my_lvl + 1):
+                prev_has = pos > 0 and levels_in_run[pos - 1] >= lvl
+                next_has = pos < len(run) - 1 and levels_in_run[pos + 1] >= lvl
+                if prev_has and next_has:
+                    beams.append("continue")
+                elif next_has:
+                    beams.append("begin")
+                elif prev_has:
+                    beams.append("end")
+                else:
+                    beams.append("forward hook" if pos == 0 else "backward hook")
+            result[ev_idx] = beams
+
+    return result
+
+
 def has_tempo_in_measure(bar: ET.Element, ns: str) -> bool:
     return bool(
         bar.findall(f".//{ns}metronome")
@@ -464,8 +583,9 @@ def _apply_single_op(
                     f"補丁預期 {before['total_quarters']}。"
                 )
 
-        # Build new event groups for target_voice: list of (onset, dur_q, staff, [ET.Element])
-        new_groups: list[tuple[Fraction, Fraction, str, list[ET.Element]]] = []
+        # Build new event groups for target_voice: first parse metadata so auto-beaming can see the whole voice
+        auto_beam = bool(after.get("auto_beam", True))
+        parsed_events: list[dict[str, Any]] = []
         prev_end = Fraction(0)
         for ev_idx, spec in enumerate(raw_events):
             if not isinstance(spec, dict):
@@ -513,20 +633,16 @@ def _apply_single_op(
                 raise ValueError(f"無效的 tie 類型：{tie_spec}（須為 start/stop/both）。")
             staccato = bool(spec.get("staccato", False))
 
-            group_elems: list[ET.Element] = []
-            if is_rest:
-                n_el = ET.Element(ns + "note")
-                ET.SubElement(n_el, ns + "rest")
-                ET.SubElement(n_el, ns + "duration").text = str(raw_dur.numerator)
-                ET.SubElement(n_el, ns + "voice").text = target_voice
-                if note_type:
-                    ET.SubElement(n_el, ns + "type").text = note_type
-                for _ in range(dots):
-                    ET.SubElement(n_el, ns + "dot")
-                ET.SubElement(n_el, ns + "staff").text = ev_staff
-                group_elems.append(n_el)
-            else:
-                pitch_tokens: list[str] = []
+            print_object = spec.get("print_object", True)
+            if not isinstance(print_object, bool):
+                raise ValueError(f"after.events[{ev_idx}].print_object 須為布林值。")
+            stem_spec = str(spec.get("stem") or "").strip().lower()
+            if stem_spec and stem_spec not in _VALID_STEM_VALUES:
+                raise ValueError(f"不支援的符幹方向：{stem_spec}（須為 up/down/none/double）。")
+            explicit_beams = _parse_explicit_beams(spec, ev_idx)
+
+            pitch_tokens: list[str] = []
+            if not is_rest:
                 if "pitches" in spec and spec["pitches"] is not None:
                     if not isinstance(spec["pitches"], list) or not spec["pitches"]:
                         raise ValueError(f"after.events[{ev_idx}].pitches 須為非空字串清單。")
@@ -535,9 +651,58 @@ def _apply_single_op(
                     pitch_tokens = [tok.strip() for tok in str(spec["pitch"]).split(",") if tok.strip()]
                 if not pitch_tokens:
                     raise ValueError(f"after.events[{ev_idx}] 非休止符事件須提供 pitch 或 pitches。")
-                for p_idx, tok in enumerate(pitch_tokens):
+
+            parsed_events.append(
+                {
+                    "onset": onset_q,
+                    "dur": dur_q,
+                    "raw_dur": raw_dur.numerator,
+                    "staff": ev_staff,
+                    "is_rest": is_rest,
+                    "note_type": note_type,
+                    "dots": dots,
+                    "tie": tie_spec,
+                    "staccato": staccato,
+                    "print_object": print_object,
+                    "stem": stem_spec,
+                    "explicit_beams": explicit_beams,
+                    "pitch_tokens": pitch_tokens,
+                }
+            )
+            prev_end = onset_q + dur_q
+
+        auto_beams = (
+            _compute_auto_beams(parsed_events, beats=st.beats, beat_type=st.beat_type)
+            if auto_beam
+            else [[] for _ in parsed_events]
+        )
+
+        # Build XML <note> elements in strict MusicXML DTD element order
+        new_groups: list[tuple[Fraction, Fraction, str, list[ET.Element]]] = []
+        for ev_idx, meta in enumerate(parsed_events):
+            group_elems: list[ET.Element] = []
+            ev_beams = meta["explicit_beams"] if meta["explicit_beams"] is not None else auto_beams[ev_idx]
+            if meta["is_rest"]:
+                n_el = ET.Element(ns + "note")
+                if not meta["print_object"]:
+                    n_el.set("print-object", "no")
+                ET.SubElement(n_el, ns + "rest")
+                ET.SubElement(n_el, ns + "duration").text = str(meta["raw_dur"])
+                ET.SubElement(n_el, ns + "voice").text = target_voice
+                if meta["note_type"]:
+                    ET.SubElement(n_el, ns + "type").text = meta["note_type"]
+                for _ in range(meta["dots"]):
+                    ET.SubElement(n_el, ns + "dot")
+                ET.SubElement(n_el, ns + "staff").text = meta["staff"]
+                group_elems.append(n_el)
+            else:
+                tie_spec = meta["tie"]
+                staccato = meta["staccato"]
+                for p_idx, tok in enumerate(meta["pitch_tokens"]):
                     step, alter, octave = _parse_pitch_token(tok)
                     n_el = ET.Element(ns + "note")
+                    if not meta["print_object"]:
+                        n_el.set("print-object", "no")
                     if p_idx > 0:
                         ET.SubElement(n_el, ns + "chord")
                     p_el = ET.SubElement(n_el, ns + "pitch")
@@ -545,17 +710,23 @@ def _apply_single_op(
                     if alter != 0:
                         ET.SubElement(p_el, ns + "alter").text = str(alter)
                     ET.SubElement(p_el, ns + "octave").text = str(octave)
-                    ET.SubElement(n_el, ns + "duration").text = str(raw_dur.numerator)
+                    ET.SubElement(n_el, ns + "duration").text = str(meta["raw_dur"])
                     if tie_spec in ("stop", "both"):
                         ET.SubElement(n_el, ns + "tie", {"type": "stop"})
                     if tie_spec in ("start", "both"):
                         ET.SubElement(n_el, ns + "tie", {"type": "start"})
                     ET.SubElement(n_el, ns + "voice").text = target_voice
-                    if note_type:
-                        ET.SubElement(n_el, ns + "type").text = note_type
-                    for _ in range(dots):
+                    if meta["note_type"]:
+                        ET.SubElement(n_el, ns + "type").text = meta["note_type"]
+                    for _ in range(meta["dots"]):
                         ET.SubElement(n_el, ns + "dot")
-                    ET.SubElement(n_el, ns + "staff").text = ev_staff
+                    if meta["stem"]:
+                        ET.SubElement(n_el, ns + "stem").text = meta["stem"]
+                    ET.SubElement(n_el, ns + "staff").text = meta["staff"]
+                    if p_idx == 0 and ev_beams:
+                        for b_lvl, b_val in enumerate(ev_beams, 1):
+                            b_el = ET.SubElement(n_el, ns + "beam", {"number": str(b_lvl)})
+                            b_el.text = b_val
                     if tie_spec or (staccato and p_idx == 0):
                         nots = ET.SubElement(n_el, ns + "notations")
                         if tie_spec in ("stop", "both"):
@@ -567,8 +738,7 @@ def _apply_single_op(
                             ET.SubElement(arts, ns + "staccato")
                     group_elems.append(n_el)
 
-            new_groups.append((onset_q, dur_q, ev_staff, group_elems))
-            prev_end = onset_q + dur_q
+            new_groups.append((meta["onset"], meta["dur"], meta["staff"], group_elems))
 
         # Group untouched voices preserving their original <note> elements & onsets
         voice_groups: dict[str, list[tuple[Fraction, Fraction, str, list[ET.Element]]]] = {}
