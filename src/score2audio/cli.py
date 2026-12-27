@@ -152,16 +152,30 @@ def ingest(
 @cli.command()
 @click.argument("job_dir", type=click.Path(path_type=Path))
 @click.option("--compare-score", type=click.Path(path_type=Path), default=None)
-@click.option("--strict", is_flag=True, help="Exit 4 if any quality issues remain.")
+@click.option("--strict", is_flag=True, help="Exit 4 if blocking quality issues remain.")
+@click.option(
+    "--fail-on",
+    type=click.Choice(["blocker", "warning"]),
+    default="blocker",
+    show_default=True,
+    help="Severity threshold for --strict gating.",
+)
 @click.option("--json", "as_json", is_flag=True)
-def audit(job_dir: Path, compare_score: Path | None, strict: bool, as_json: bool) -> None:
+def audit(
+    job_dir: Path,
+    compare_score: Path | None,
+    strict: bool,
+    fail_on: str,
+    as_json: bool,
+) -> None:
     """Stage 2: Run deterministic notation, rhythm, reference, and dual-engine audits."""
     ws = JobWorkspace(job_dir)
     report, report_path = audit_job(ws, compare_score=compare_score)
     out = report.model_dump(mode="json")
     out["report_path"] = str(report_path)
     _emit(out, as_json)
-    if strict and report.quality_issue_count > 0:
+    blocking = report.blocker_count if fail_on == "blocker" else (report.blocker_count + report.warning_count)
+    if strict and blocking > 0:
         sys.exit(ExitCode.AUDIT_OR_OMR_BLOCKED)
 
 
@@ -243,6 +257,13 @@ def semantics(job_dir: Path, as_json: bool) -> None:
 @click.option("--format", "fmt", type=click.Choice(["mp3", "wav"]), default="mp3", show_default=True)
 @click.option("--tempo", type=int, default=88, show_default=True)
 @click.option("--strict/--no-strict", default=True, show_default=True)
+@click.option(
+    "--fail-on",
+    type=click.Choice(["blocker", "warning"]),
+    default="blocker",
+    show_default=True,
+    help="Severity threshold for --strict gating.",
+)
 @click.option("--musescore", type=click.Path(path_type=Path), default=None)
 @click.option("--ffmpeg", type=click.Path(path_type=Path), default=None)
 @click.option("--oracle", type=click.Path(path_type=Path), default=None)
@@ -254,6 +275,7 @@ def render(
     fmt: str,
     tempo: int,
     strict: bool,
+    fail_on: str,
     musescore: Path | None,
     ffmpeg: Path | None,
     oracle: Path | None,
@@ -268,6 +290,7 @@ def render(
         fmt=fmt,
         fallback_tempo=tempo,
         strict=strict,
+        fail_on=fail_on,
         musescore_exe=musescore,
         ffmpeg_exe=ffmpeg,
         oracle_path=oracle,

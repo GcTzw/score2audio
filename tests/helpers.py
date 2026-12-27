@@ -18,7 +18,7 @@ if mode == 'split':
     shutil.copyfile(os.environ['TEST_SCORE'], out / 'second.musicxml')
 """
 
-_SYNTH_BODY = """import os, pathlib, sys, wave
+_SYNTH_BODY = """import os, pathlib, re, sys, wave
 out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
 inp = pathlib.Path(sys.argv[-1])
 assert inp.exists(), inp
@@ -34,17 +34,38 @@ elif out.suffix == '.mid' and mode == 'bad-midi':
 elif out.suffix == '.mid':
     text = inp.read_text('utf-8', errors='ignore')
     n_bars = max(1, text.count('<measure'))
-    quarters = 1 if mode == 'short-midi' else n_bars * 4
-    ticks = quarters * 480
-    vlq = [ticks & 0x7F]
-    ticks >>= 7
-    while ticks:
-        vlq.append((ticks & 0x7F) | 0x80)
-        ticks >>= 7
-    vlq.reverse()
-    trk = bytes([0x00, 0x90, 0x3C, 0x50]) + bytes(vlq) + bytes([0x80, 0x3C, 0x00, 0x00, 0xFF, 0x2F, 0x00])
+    m_b = re.search(r'<beats>(\d+)</beats>', text)
+    m_bt = re.search(r'<beat-type>(\d+)</beat-type>', text)
+    bar_q = (int(m_b.group(1)) * 4.0 / int(m_bt.group(1))) if (m_b and m_bt) else 4.0
+    total_q = max(1.0, n_bars * bar_q)
+    if mode == 'short-midi':
+        total_q = 1.0
+    elif mode == 'long-midi':
+        total_q = total_q * 1.5 + 4.0
+    total_ticks = max(480, int(round(total_q * 480)))
+    n_notes = max(1, text.count('<pitch>'))
+    if mode == 'drop-notes':
+        n_notes = 1
+    def _vlq(val):
+        buf = [val & 0x7F]
+        val >>= 7
+        while val:
+            buf.append((val & 0x7F) | 0x80)
+            val >>= 7
+        buf.reverse()
+        return bytes(buf)
+    trk = bytearray()
+    step = max(1, total_ticks // n_notes)
+    used = 0
+    for idx in range(n_notes):
+        dur = (total_ticks - used) if idx == n_notes - 1 else step
+        trk.extend(b'\\x00\\x90\\x3C\\x50')
+        trk.extend(_vlq(dur))
+        trk.extend(b'\\x80\\x3C\\x00')
+        used += dur
+    trk.extend(b'\\x00\\xFF\\x2F\\x00')
     hdr = b'MThd' + (6).to_bytes(4, 'big') + (0).to_bytes(2, 'big') + (1).to_bytes(2, 'big') + (480).to_bytes(2, 'big')
-    out.write_bytes(hdr + b'MTrk' + len(trk).to_bytes(4, 'big') + trk)
+    out.write_bytes(hdr + b'MTrk' + len(trk).to_bytes(4, 'big') + bytes(trk))
 elif out.suffix == '.wav':
     with wave.open(str(out), 'wb') as f:
         f.setparams((1, 2, 8000, 0, 'NONE', 'not compressed'))

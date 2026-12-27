@@ -31,6 +31,7 @@ from score2audio.xml_score import (
     serialize_score,
     split_ns,
     voice_durations_in_measure,
+    voice_timeline_ends_in_measure,
 )
 
 LEGACY_TEMPO_SCHEMA = "score2audio-tempo-patch-v1"
@@ -44,6 +45,7 @@ VALID_MUSICXML_NOTE_TYPES = frozenset(
     {"maxima", "long", "breve", "whole", "half", "quarter", "eighth", "16th", "32nd", "64th", "128th", "256th"}
 )
 _ENDING_NUM_RE = re.compile(r"^[1-9][0-9]*(?:,\s*[1-9][0-9]*)*$")
+_PITCH_TOKEN_RE = re.compile(r"^([A-Ga-g])(##|bb|#|b)?([0-9])$")
 VALID_NOTE_TYPES = {
     Fraction(4, 1): "whole",
     Fraction(2, 1): "half",
@@ -53,6 +55,25 @@ VALID_NOTE_TYPES = {
     Fraction(1, 8): "32nd",
     Fraction(1, 16): "64th",
 }
+DOTTED_NOTE_TYPES = {
+    Fraction(6, 1): ("whole", 1),
+    Fraction(3, 1): ("half", 1),
+    Fraction(3, 2): ("quarter", 1),
+    Fraction(3, 4): ("eighth", 1),
+    Fraction(3, 8): ("16th", 1),
+    Fraction(3, 16): ("32nd", 1),
+}
+
+
+def _parse_pitch_token(token: str) -> tuple[str, int, int]:
+    m = _PITCH_TOKEN_RE.fullmatch(token.strip())
+    if not m:
+        raise ValueError(f"無效的音高字串：{token}（範例：C4、F#4、Ab4、Bb3）。")
+    step = m.group(1).upper()
+    acc = m.group(2) or ""
+    alter = {"": 0, "#": 1, "##": 2, "b": -1, "bb": -2}[acc]
+    octave = int(m.group(3))
+    return step, alter, octave
 
 
 def has_tempo_in_measure(bar: ET.Element, ns: str) -> bool:
@@ -408,6 +429,215 @@ def _apply_single_op(
         if op.before and "step" in op.before:
             _check_before_pitch(ev, op.before)
         bar.remove(ev.element)
+        touched_rhythm.add(m_ord)
+        return touched_rhythm
+
+    if op.op == "replace_measure_voice":
+        target_voice = str(op.target.voice or "1").strip()
+        target_staff = str(op.target.staff or "1").strip()
+        raw_events = after.get("events")
+        if not isinstance(raw_events, list):
+            raise ValueError("replace_measure_voice 的 after.events 必須為事件清單。")
+
+        # Extract existing timeline events grouped per voice (keeping chord tones glued to root)
+        existing_events, effective_div = extract_measure_events(bar, ns, st.divisions, ordinal=m_ord)
+        before = op.before or {}
+        existing_target_notes = [e for e in existing_events if e.voice == target_voice and not e.grace]
+        if "note_count" in before and len(existing_target_notes) != int(before["note_count"]):
+            raise ValueError(
+                f"before.note_count 不符：聲線 {target_voice} 實際有 {len(existing_target_notes)} 個音符／休止符，"
+                f"補丁預期 {before['note_count']}。"
+            )
+        if "event_count" in before:
+            actual_ev_cnt = sum(1 for e in existing_target_notes if not e.chord)
+            if actual_ev_cnt != int(before["event_count"]):
+                raise ValueError(
+                    f"before.event_count 不符：聲線 {target_voice} 實際有 {actual_ev_cnt} 個起拍事件，"
+                    f"補丁預期 {before['event_count']}。"
+                )
+        if "total_quarters" in before:
+            cur_totals = voice_durations_in_measure(bar, ns, st.divisions)
+            actual_tot = cur_totals.get(target_voice, Fraction(0))
+            if actual_tot != parse_fraction(before["total_quarters"]):
+                raise ValueError(
+                    f"before.total_quarters 不符：聲線 {target_voice} 實際為 {actual_tot} 拍，"
+                    f"補丁預期 {before['total_quarters']}。"
+                )
+
+        # Build new event groups for target_voice: list of (onset, dur_q, staff, [ET.Element])
+        new_groups: list[tuple[Fraction, Fraction, str, list[ET.Element]]] = []
+        prev_end = Fraction(0)
+        for ev_idx, spec in enumerate(raw_events):
+            if not isinstance(spec, dict):
+                raise ValueError(f"after.events[{ev_idx}] 必須為物件。")
+            onset_q = parse_fraction(spec.get("onset", prev_end))
+            if onset_q < 0:
+                raise ValueError(f"after.events[{ev_idx}] 的 onset 不可小於 0。")
+            if onset_q < prev_end:
+                raise ValueError(
+                    f"after.events[{ev_idx}] 的 onset={onset_q} 與前一事件結束時間 {prev_end} 重疊。"
+                )
+            if "dur" not in spec and "duration_quarter" not in spec:
+                raise ValueError(f"after.events[{ev_idx}] 缺少 dur（或 duration_quarter）。")
+            dur_q = parse_fraction(spec.get("dur", spec.get("duration_quarter")))
+            if dur_q <= 0:
+                raise ValueError(f"after.events[{ev_idx}] 時值必須大於 0。")
+            raw_dur = dur_q * effective_div
+            if raw_dur.denominator != 1:
+                raise ValueError(
+                    f"after.events[{ev_idx}] 時值 {dur_q} 無法以當前 divisions={effective_div} 精確表示。"
+                )
+            raw_onset_ticks = onset_q * effective_div
+            if raw_onset_ticks.denominator != 1:
+                raise ValueError(
+                    f"after.events[{ev_idx}] onset={onset_q} 無法以當前 divisions={effective_div} 精確表示。"
+                )
+            ev_staff = str(spec.get("staff") or target_staff).strip()
+            is_rest = bool(spec.get("rest", False))
+
+            # Infer note type and dots cleanly
+            inferred_type: str | None = None
+            inferred_dots = 0
+            if dur_q in VALID_NOTE_TYPES:
+                inferred_type = VALID_NOTE_TYPES[dur_q]
+            elif dur_q in DOTTED_NOTE_TYPES:
+                inferred_type, inferred_dots = DOTTED_NOTE_TYPES[dur_q]
+            note_type = str(spec["type"]).strip() if "type" in spec and spec["type"] is not None else inferred_type
+            if note_type is not None and note_type not in VALID_MUSICXML_NOTE_TYPES:
+                raise ValueError(f"不支援的音符時值類型：{note_type}")
+            dots = int(spec.get("dots", inferred_dots if "type" not in spec else 0))
+            if not 0 <= dots <= 2:
+                raise ValueError(f"dots 須介於 0 與 2：{dots}")
+            tie_spec = str(spec.get("tie") or "").strip().lower()
+            if tie_spec and tie_spec not in ("start", "stop", "both"):
+                raise ValueError(f"無效的 tie 類型：{tie_spec}（須為 start/stop/both）。")
+            staccato = bool(spec.get("staccato", False))
+
+            group_elems: list[ET.Element] = []
+            if is_rest:
+                n_el = ET.Element(ns + "note")
+                ET.SubElement(n_el, ns + "rest")
+                ET.SubElement(n_el, ns + "duration").text = str(raw_dur.numerator)
+                ET.SubElement(n_el, ns + "voice").text = target_voice
+                if note_type:
+                    ET.SubElement(n_el, ns + "type").text = note_type
+                for _ in range(dots):
+                    ET.SubElement(n_el, ns + "dot")
+                ET.SubElement(n_el, ns + "staff").text = ev_staff
+                group_elems.append(n_el)
+            else:
+                pitch_tokens: list[str] = []
+                if "pitches" in spec and spec["pitches"] is not None:
+                    if not isinstance(spec["pitches"], list) or not spec["pitches"]:
+                        raise ValueError(f"after.events[{ev_idx}].pitches 須為非空字串清單。")
+                    pitch_tokens = [str(tok).strip() for tok in spec["pitches"]]
+                elif "pitch" in spec and spec["pitch"] is not None:
+                    pitch_tokens = [tok.strip() for tok in str(spec["pitch"]).split(",") if tok.strip()]
+                if not pitch_tokens:
+                    raise ValueError(f"after.events[{ev_idx}] 非休止符事件須提供 pitch 或 pitches。")
+                for p_idx, tok in enumerate(pitch_tokens):
+                    step, alter, octave = _parse_pitch_token(tok)
+                    n_el = ET.Element(ns + "note")
+                    if p_idx > 0:
+                        ET.SubElement(n_el, ns + "chord")
+                    p_el = ET.SubElement(n_el, ns + "pitch")
+                    ET.SubElement(p_el, ns + "step").text = step
+                    if alter != 0:
+                        ET.SubElement(p_el, ns + "alter").text = str(alter)
+                    ET.SubElement(p_el, ns + "octave").text = str(octave)
+                    ET.SubElement(n_el, ns + "duration").text = str(raw_dur.numerator)
+                    if tie_spec in ("stop", "both"):
+                        ET.SubElement(n_el, ns + "tie", {"type": "stop"})
+                    if tie_spec in ("start", "both"):
+                        ET.SubElement(n_el, ns + "tie", {"type": "start"})
+                    ET.SubElement(n_el, ns + "voice").text = target_voice
+                    if note_type:
+                        ET.SubElement(n_el, ns + "type").text = note_type
+                    for _ in range(dots):
+                        ET.SubElement(n_el, ns + "dot")
+                    ET.SubElement(n_el, ns + "staff").text = ev_staff
+                    if tie_spec or (staccato and p_idx == 0):
+                        nots = ET.SubElement(n_el, ns + "notations")
+                        if tie_spec in ("stop", "both"):
+                            ET.SubElement(nots, ns + "tied", {"type": "stop"})
+                        if tie_spec in ("start", "both"):
+                            ET.SubElement(nots, ns + "tied", {"type": "start"})
+                        if staccato and p_idx == 0:
+                            arts = ET.SubElement(nots, ns + "articulations")
+                            ET.SubElement(arts, ns + "staccato")
+                    group_elems.append(n_el)
+
+            new_groups.append((onset_q, dur_q, ev_staff, group_elems))
+            prev_end = onset_q + dur_q
+
+        # Group untouched voices preserving their original <note> elements & onsets
+        voice_groups: dict[str, list[tuple[Fraction, Fraction, str, list[ET.Element]]]] = {}
+        for ev in existing_events:
+            if ev.voice == target_voice:
+                continue
+            v_list = voice_groups.setdefault(ev.voice, [])
+            if ev.chord and v_list and v_list[-1][0] == ev.onset:
+                v_list[-1][3].append(ev.element)
+            else:
+                v_list.append((ev.onset, Fraction(0) if ev.grace else ev.duration, ev.staff, [ev.element]))
+
+        if new_groups:
+            voice_groups[target_voice] = new_groups
+
+        # Preserve non-voice elements in place: leading elements before notes, trailing right barlines after notes
+        leading: list[ET.Element] = []
+        trailing: list[ET.Element] = []
+        for child in list(bar):
+            _, local = split_ns(child.tag)
+            if local in ("note", "backup", "forward"):
+                continue
+            if local == "barline" and (child.attrib.get("location") or "right") != "left":
+                trailing.append(child)
+            else:
+                leading.append(child)
+
+        # Rebuild measure children with exact <backup>/<forward> timeline alignment
+        rebuilt: list[ET.Element] = list(leading)
+        cursor = Fraction(0)
+        sorted_voices = sorted(voice_groups.keys(), key=lambda v: (int(v) if v.isdigit() else 999, v))
+        for v_idx, v_name in enumerate(sorted_voices):
+            if v_idx > 0 and cursor > 0:
+                bk_ticks = cursor * effective_div
+                if bk_ticks.denominator != 1:
+                    raise ValueError(f"無法以 divisions={effective_div} 精確重建 backup（{cursor} 拍）。")
+                bk = ET.Element(ns + "backup")
+                ET.SubElement(bk, ns + "duration").text = str(bk_ticks.numerator)
+                rebuilt.append(bk)
+                cursor = Fraction(0)
+
+            for onset_q, dur_q, ev_staff, elems in voice_groups[v_name]:
+                if onset_q > cursor:
+                    fw_ticks = (onset_q - cursor) * effective_div
+                    if fw_ticks.denominator != 1:
+                        raise ValueError(
+                            f"無法以 divisions={effective_div} 精確重建 forward（{onset_q - cursor} 拍）。"
+                        )
+                    fw = ET.Element(ns + "forward")
+                    ET.SubElement(fw, ns + "duration").text = str(fw_ticks.numerator)
+                    ET.SubElement(fw, ns + "voice").text = v_name
+                    ET.SubElement(fw, ns + "staff").text = ev_staff
+                    rebuilt.append(fw)
+                    cursor = onset_q
+                elif onset_q < cursor:
+                    bk_ticks = (cursor - onset_q) * effective_div
+                    if bk_ticks.denominator != 1:
+                        raise ValueError(
+                            f"無法以 divisions={effective_div} 精確重建 backup（{cursor - onset_q} 拍）。"
+                        )
+                    bk = ET.Element(ns + "backup")
+                    ET.SubElement(bk, ns + "duration").text = str(bk_ticks.numerator)
+                    rebuilt.append(bk)
+                    cursor = onset_q
+                rebuilt.extend(elems)
+                cursor += dur_q
+
+        rebuilt.extend(trailing)
+        bar[:] = rebuilt
         touched_rhythm.add(m_ord)
         return touched_rhythm
 
@@ -768,9 +998,29 @@ def apply_patch_bytes(
             if st.implicit:
                 continue
             totals = voice_durations_in_measure(st.element, ns, st.divisions)
+            ends = voice_timeline_ends_in_measure(st.element, ns, st.divisions)
+            events, _ = extract_measure_events(st.element, ns, st.divisions, ordinal=m_ord)
+            min_onsets: dict[str, Fraction] = {}
+            for ev in events:
+                if ev.grace:
+                    continue
+                prev_min = min_onsets.get(ev.voice)
+                if prev_min is None or ev.onset < prev_min:
+                    min_onsets[ev.voice] = ev.onset
             expected = st.expected_quarters
-            for voice, total in totals.items():
-                if total != expected:
+            for voice in sorted(set(totals) | set(ends)):
+                total = totals.get(voice, Fraction(0))
+                end_pos = ends.get(voice, Fraction(0))
+                if total > expected or end_pos > expected:
+                    errors.append(
+                        f"小節 {m_ord} 聲線 {voice} 套用補丁後總拍數為 {total}（時間軸終點 {end_pos} 拍），"
+                        f"超過拍號 {st.beats}/{st.beat_type}（預期 {expected} 拍）。"
+                    )
+                    continue
+                # Full-bar voices without forward gaps must conserve exact measure duration;
+                # secondary voices starting partway via <forward> are valid as long as end_pos <= expected.
+                has_forward_offset = min_onsets.get(voice, Fraction(0)) > 0 or end_pos > total
+                if not has_forward_offset and total != expected:
                     errors.append(
                         f"小節 {m_ord} 聲線 {voice} 套用補丁後總拍數為 {total}，違反拍號 {st.beats}/{st.beat_type}（預期 {expected} 拍）。"
                     )

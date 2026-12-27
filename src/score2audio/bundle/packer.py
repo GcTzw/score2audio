@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import io
 import json
 from pathlib import Path
 import re
@@ -23,14 +24,23 @@ from score2audio.models import (
     ScorePatchV1,
 )
 from score2audio.workspace import utc_now_iso, write_json_atomic
-from score2audio.xml_score import MAX_PDF_PAGES, iter_measure_states, parse_xml_file_safe, read_score_file
+from score2audio.xml_score import (
+    MAX_PDF_PAGES,
+    MAX_XML_BYTES,
+    iter_measure_states,
+    parse_xml_bytes_safe,
+    parse_xml_file_safe,
+    read_score_file,
+)
 
 CROP_DPI = 144
 SOURCE_ZOOM = 2.7
 MAX_IMAGE_PIXELS = 40_000_000
+MAX_OMR_ZIP_ENTRIES = 512
+MAX_OMR_PNG_BYTES = 32 * 1024 * 1024
 
 
-def _open_image_safe(path: Path) -> Image.Image:
+def _open_image_safe(path: Path | io.BytesIO) -> Image.Image:
     """Open an image while enforcing a strict pixel-count cap against decompression bombs."""
     prev_limit = Image.MAX_IMAGE_PIXELS
     effective = MAX_IMAGE_PIXELS if prev_limit is None else min(prev_limit, MAX_IMAGE_PIXELS)
@@ -60,6 +70,7 @@ _CODE_TO_ALLOWED_OPS: dict[str, list[AllowedPatchOp]] = {
         "add_note_or_rest",
         "remove_note_or_rest",
         "set_note_duration",
+        "replace_measure_voice",
     ],
     "TEMPO_MARK_REVIEW": ["set_tempo"],
     "TUPLET_SCOPE_REVIEW": ["set_tuplet_group", "set_note_duration"],
@@ -71,10 +82,17 @@ _CODE_TO_ALLOWED_OPS: dict[str, list[AllowedPatchOp]] = {
         "set_note_duration",
         "add_note_or_rest",
         "remove_note_or_rest",
+        "replace_measure_voice",
         "set_key_signature",
         "set_octave_shift",
     ],
-    "MEASURE_DURATION_OVERFLOW": ["set_note_duration", "add_note_or_rest", "remove_note_or_rest", "set_tuplet_group"],
+    "MEASURE_DURATION_OVERFLOW": [
+        "replace_measure_voice",
+        "set_note_duration",
+        "add_note_or_rest",
+        "remove_note_or_rest",
+        "set_tuplet_group",
+    ],
     "REPEAT_ENDING_STRUCTURE": ["set_repeat_or_ending"],
     "UNPRINTED_DYNAMIC_OVERRIDE": ["set_dynamic"],
     "AUDIO_SUSPECT_MEASURE": [
@@ -300,6 +318,181 @@ def _render_musescore_crops(
     return rendered
 
 
+def _read_zip_member_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo, max_bytes: int) -> bytes:
+    """Safely stream a zip entry with decompression-bomb ratio and byte-cap checks."""
+    if info.filename.startswith("/") or info.filename.startswith("\\") or ".." in Path(info.filename).parts:
+        raise ValueError(f"不安全的壓縮檔路徑：{info.filename}")
+    if info.file_size > max_bytes:
+        raise ValueError(f"壓縮檔項目超過上限：{info.filename}")
+    if info.compress_size > 0 and info.file_size > info.compress_size * 100 and info.file_size > 1_000_000:
+        raise ValueError(f"壓縮檔項目壓縮比異常：{info.filename}")
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            buf = stream.read(65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise ValueError(f"解壓縮內容超過上限：{info.filename}")
+            chunks.append(buf)
+    return b"".join(chunks)
+
+
+def _extract_omr_sheet_boxes(sheet_xml: bytes, sheet_idx: int) -> list[CropBox]:
+    """Parse measure bounding boxes from one Audiveris sheet#N.xml file."""
+    root = parse_xml_bytes_safe(sheet_xml)
+    boxes: list[CropBox] = []
+    for sys_el in root.iter("system"):
+        # Compute vertical span of the system from its staves or own bounds
+        y_vals: list[float] = []
+        for staff_el in sys_el.iter("staff"):
+            sb = staff_el.find("bounds")
+            if sb is not None:
+                try:
+                    sy = float(sb.attrib["y"])
+                    sh = float(sb.attrib.get("h") or sb.attrib.get("height") or "0")
+                    if sh > 0:
+                        y_vals.extend([sy, sy + sh])
+                except (KeyError, ValueError):
+                    pass
+            for line_el in staff_el.findall("line"):
+                for pt in line_el.findall("point"):
+                    if "y" in pt.attrib:
+                        try:
+                            y_vals.append(float(pt.attrib["y"]))
+                        except ValueError:
+                            pass
+        if not y_vals:
+            sys_b = sys_el.find("bounds")
+            if sys_b is not None:
+                try:
+                    sy = float(sys_b.attrib["y"])
+                    sh = float(sys_b.attrib.get("h") or sys_b.attrib.get("height") or "0")
+                    if sh > 0:
+                        y_vals.extend([sy, sy + sh])
+                except (KeyError, ValueError):
+                    pass
+        sys_y0 = min(y_vals) if y_vals else 0.0
+        sys_y1 = max(y_vals) if y_vals else 0.0
+
+        sys_measures: list[CropBox] = []
+        for m_el in sys_el.findall(".//measure"):
+            if m_el.attrib.get("dummy", "").lower() == "true":
+                continue
+            mb = m_el.find("bounds")
+            if mb is not None:
+                try:
+                    mx = float(mb.attrib["x"])
+                    my = float(mb.attrib["y"])
+                    mw = float(mb.attrib.get("w") or mb.attrib.get("width") or "0")
+                    mh = float(mb.attrib.get("h") or mb.attrib.get("height") or "0")
+                    if mw > 0 and mh > 0:
+                        sys_measures.append(CropBox(sheet_idx, mx, my, mx + mw, my + mh))
+                        continue
+                except (KeyError, ValueError):
+                    pass
+            stack = m_el.find("stack")
+            if stack is not None and sys_y1 > sys_y0:
+                try:
+                    left = float(stack.attrib["left"])
+                    right = float(stack.attrib["right"])
+                    if right > left:
+                        sys_measures.append(CropBox(sheet_idx, left, sys_y0, right, sys_y1))
+                        continue
+                except (KeyError, ValueError):
+                    pass
+            if "left" in m_el.attrib and "right" in m_el.attrib and sys_y1 > sys_y0:
+                try:
+                    left = float(m_el.attrib["left"])
+                    right = float(m_el.attrib["right"])
+                    if right > left:
+                        sys_measures.append(CropBox(sheet_idx, left, sys_y0, right, sys_y1))
+                except ValueError:
+                    pass
+        sys_measures.sort(key=lambda b: b.x0)
+        boxes.extend(sys_measures)
+    return boxes
+
+
+def _render_omr_source_crops(
+    omr_archive_path: Path | None,
+    measure_count: int,
+    ordinals: set[int],
+    crops_dir: Path,
+) -> dict[int, Path]:
+    """Fallback source crop extractor for scanned PDFs using Audiveris .omr archive sheet PNG + XML."""
+    if not ordinals or omr_archive_path is None or not omr_archive_path.is_file():
+        return {}
+    if not zipfile.is_zipfile(omr_archive_path):
+        return {}
+
+    rendered: dict[int, Path] = {}
+    try:
+        with zipfile.ZipFile(omr_archive_path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_OMR_ZIP_ENTRIES:
+                return {}
+            sheet_xmls: dict[int, zipfile.ZipInfo] = {}
+            sheet_pngs: dict[int, zipfile.ZipInfo] = {}
+            for info in infos:
+                m_sheet = re.match(r"^sheet#(\d+)/(.+)$", info.filename)
+                if not m_sheet:
+                    continue
+                s_num = int(m_sheet.group(1))
+                rel = m_sheet.group(2)
+                if rel == f"sheet#{s_num}.xml" or (rel.endswith(".xml") and s_num not in sheet_xmls):
+                    sheet_xmls[s_num] = info
+                elif rel.lower() == "binary.png":
+                    sheet_pngs[s_num] = info
+                elif rel.lower() == "gray.png" and (
+                    s_num not in sheet_pngs or not sheet_pngs[s_num].filename.lower().endswith("/binary.png")
+                ):
+                    sheet_pngs[s_num] = info
+                elif rel.lower().endswith(".png") and s_num not in sheet_pngs:
+                    sheet_pngs[s_num] = info
+
+            if not sheet_xmls or len(sheet_xmls) > MAX_PDF_PAGES:
+                return {}
+
+            all_boxes: list[CropBox] = []
+            for s_num in sorted(sheet_xmls):
+                xml_bytes = _read_zip_member_bounded(zf, sheet_xmls[s_num], MAX_XML_BYTES)
+                all_boxes.extend(_extract_omr_sheet_boxes(xml_bytes, s_num))
+
+            if len(all_boxes) != measure_count:
+                return {}
+
+            by_sheet: dict[int, list[tuple[int, CropBox]]] = {}
+            for ord_num in sorted(ordinals):
+                if 1 <= ord_num <= len(all_boxes):
+                    box = all_boxes[ord_num - 1]
+                    by_sheet.setdefault(box.page, []).append((ord_num, box))
+
+            for s_num, entries in by_sheet.items():
+                png_info = sheet_pngs.get(s_num)
+                if png_info is None:
+                    continue
+                png_bytes = _read_zip_member_bounded(zf, png_info, MAX_OMR_PNG_BYTES)
+                with _open_image_safe(io.BytesIO(png_bytes)) as raw_im:
+                    im = raw_im.convert("RGB")
+                for ord_num, box in entries:
+                    pad_x = max(24.0, (box.x1 - box.x0) * 0.14)
+                    pad_y = max(32.0, (box.y1 - box.y0) * 0.18)
+                    dest = crops_dir / f"m{ord_num:04d}-source.png"
+                    _save_framed_crop(
+                        im,
+                        (box.x0 - pad_x, box.y0 - pad_y, box.x1 + pad_x, box.y1 + pad_y),
+                        (box.x0, box.y0 - pad_y * 0.35, box.x1, box.y1 + pad_y * 0.35),
+                        dest,
+                    )
+                    rendered[ord_num] = dest
+    except Exception:
+        return {}
+    return rendered
+
+
 def build_issue_bundle(
     *,
     job_id: str,
@@ -309,6 +502,7 @@ def build_issue_bundle(
     out_dir: Path,
     pdf_path: Path | None = None,
     alt_score_path: Path | None = None,
+    omr_archive_path: Path | None = None,
     musescore_exe: str | Path | None = None,
     extra_suspect_measures: list[int] | None = None,
     create_zip: bool = False,
@@ -346,6 +540,9 @@ def build_issue_bundle(
     source_boxes = _extract_source_boxes(pdf_path) if (pdf_path and pdf_path.is_file()) else None
     if source_boxes is not None and len(source_boxes) != measure_count:
         source_boxes = None
+    omr_source_crops: dict[int, Path] = {}
+    if source_boxes is None and omr_archive_path is not None:
+        omr_source_crops = _render_omr_source_crops(omr_archive_path, measure_count, target_ordinals, crops_dir)
     rendered_crops = _render_musescore_crops(musescore_exe, score_path, measure_count, target_ordinals, crops_dir)
 
     items: list[IssueBundleItem] = []
@@ -382,13 +579,27 @@ def build_issue_bundle(
                         src_crop_rel = created.relative_to(out_dir).as_posix()
                 else:
                     src_crop_rel = dest.relative_to(out_dir).as_posix()
+            elif m_ord in omr_source_crops:
+                src_crop_rel = omr_source_crops[m_ord].relative_to(out_dir).as_posix()
             else:
-                crop_note = "未取得向量小節幾何或缺少 pdfplumber/pypdfium2；請以 MusicXML 片段與原譜紙本/PDF 對照。"
+                crop_note = "缺少原譜局部裁圖（未取得向量 PDF 小節幾何或 Audiveris .omr 座標）；請以 MusicXML 片段與原譜紙本/PDF 對照。"
 
             if m_ord in rendered_crops:
                 ren_crop_rel = rendered_crops[m_ord].relative_to(out_dir).as_posix()
 
-        crop_status = "ok" if (src_crop_rel or ren_crop_rel) else "unavailable"
+        if src_crop_rel and ren_crop_rel:
+            crop_status = "ok"
+            effective_note = None
+        elif src_crop_rel or ren_crop_rel:
+            crop_status = "partial"
+            if not src_crop_rel:
+                effective_note = crop_note or "缺少原譜局部裁圖，僅有 MuseScore 辨識渲染圖；請對照原譜 PDF／紙本。"
+            else:
+                effective_note = "缺少 MuseScore 辨識渲染圖，僅有原譜局部裁圖。"
+        else:
+            crop_status = "unavailable"
+            effective_note = crop_note or "原譜與 MuseScore 渲染裁圖皆無法產生。"
+
         items.append(
             IssueBundleItem(
                 issue_id=issue_id,
@@ -401,7 +612,7 @@ def build_issue_bundle(
                 source_crop_path=src_crop_rel,
                 rendered_crop_path=ren_crop_rel,
                 crop_status=crop_status,  # type: ignore[arg-type]
-                crop_note=crop_note if crop_status == "unavailable" else None,
+                crop_note=effective_note,
                 measure_xml=measure_xml,
                 context_summary=ctx,
                 alt_engine_events=alt_events,

@@ -71,6 +71,8 @@ class AuditReport(BaseModel):
     quality_issues: list[Issue] = Field(default_factory=list)
     rhythm_advisories: list[Issue] = Field(default_factory=list)
     quality_issue_count: int = 0
+    blocker_count: int = 0
+    warning_count: int = 0
 
 
 # --- Controlled Declarative Patch Schema (score2audio-patch-v1) ---
@@ -81,6 +83,7 @@ AllowedPatchOp = Literal[
     "set_note_duration",
     "add_note_or_rest",
     "remove_note_or_rest",
+    "replace_measure_voice",
     "set_tuplet_group",
     "set_key_signature",
     "set_time_signature",
@@ -241,7 +244,7 @@ class IssueBundleItem(BaseModel):
     detail: str
     source_crop_path: str | None = None
     rendered_crop_path: str | None = None
-    crop_status: Literal["ok", "unavailable"] = "unavailable"
+    crop_status: Literal["ok", "partial", "unavailable"] = "unavailable"
     crop_note: str | None = None
     measure_xml: str | None = None
     context_summary: dict[str, Any] = Field(default_factory=dict)
