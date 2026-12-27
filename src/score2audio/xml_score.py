@@ -512,3 +512,21 @@ def expected_playback_quarters(root: ET.Element, ns: str) -> tuple[Fraction, Fra
     )
     return straight_total, last_sounding_end, has_repeats_or_endings
 
+
+def expected_sounding_note_ons(root: ET.Element, ns: str) -> int:
+    """Count expected MIDI NoteOn events in a straight-through playthrough (excluding rests, grace, and tie stops)."""
+    count = 0
+    for m in get_measures(root, ns):
+        for n in m.findall(ns + "note"):
+            if n.find(ns + "pitch") is None:
+                continue
+            if n.find(ns + "grace") is not None:
+                continue
+            if n.attrib.get("print-object") == "no":
+                continue
+            if any(t.attrib.get("type") == "stop" for t in n.findall(ns + "tie")):
+                continue
+            count += 1
+    return count
+
+

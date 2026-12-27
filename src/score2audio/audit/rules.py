@@ -214,6 +214,8 @@ def inspect_measure_duration_overflows(root: ET.Element, ns: str) -> list[Issue]
             end_pos = ends.get(voice, Fraction(0))
             effective = max(total, end_pos)
             if effective > expected:
+                overflow = effective - expected
+                sev = "blocker" if overflow >= Fraction(1, 4) else "warning"
                 extra_note = (
                     f"（含 forward/backup 時間軸終點達 {end_pos} 拍，音符累加 {total} 拍）"
                     if end_pos > total
@@ -222,7 +224,7 @@ def inspect_measure_duration_overflows(root: ET.Element, ns: str) -> list[Issue]
                 issues.append(
                     Issue(
                         code="MEASURE_DURATION_OVERFLOW",
-                        severity="warning",
+                        severity=sev,  # type: ignore[arg-type]
                         measure=st.number,
                         measure_ordinal=st.ordinal,
                         page=st.page,

@@ -186,7 +186,7 @@ def build_ai_review_assistant(ws: JobWorkspace) -> dict[str, Any]:
         "1. **不可更改 `bindings` 裡的 SHA-256 雜湊值**，否則把關引擎會拒絕套用。",
         "2. **看不清楚或有歧義的音符絕不可猜測**：請將該操作 `confidence` 設為低於 `0.85`，並把問題寫進 `questions_for_human` 交由人工決定。",
         "3. **修改音高（`set_note_pitch`）或刪除音符（`remove_note_or_rest`）必須提供精確 `before` 快照**（例如 `{\"step\":\"F\",\"alter\":0,\"octave\":4}`），且修改時值必須維持該小節拍數守恆。",
-        "4. **允許的操作白名單（`op`）**：`set_note_pitch`、`set_note_duration`、`set_tuplet_group`、`add_note_or_rest`、`remove_note_or_rest`、`set_octave_shift`、`set_tempo`、`set_dynamic`、`set_pedal`、`set_key_signature`、`set_time_signature`、`set_repeat_or_ending`（移除誤辨房號可於 `after` 設 `\"remove_ending\": true` 並於 `before` 鎖定 `ending_number`/`ending_type`）。",
+        "4. **允許的操作白名單（`op`）**：`set_note_pitch`、`set_note_duration`、`set_tuplet_group`、`add_note_or_rest`、`remove_note_or_rest`、`replace_measure_voice`（重寫單一聲部並自動重建 backup/forward）、`set_octave_shift`、`set_tempo`、`set_dynamic`、`set_pedal`、`set_key_signature`、`set_time_signature`、`set_repeat_or_ending`（移除誤辨房號可於 `after` 設 `\"remove_ending\": true` 並於 `before` 鎖定 `ending_number`/`ending_type`）。",
         "5. 每個操作皆須填寫唯一 `id`（如 `op-01`）、`target`（含 `measure`、`staff`、`voice`，改音符另附 `onset_quarter` 與 `note_index`）、`confidence`（0.0～1.0）與簡短 `evidence`。",
         "",
         "【請以此模板回傳純 JSON（不要加額外解說或尾端註解）】",

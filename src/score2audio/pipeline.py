@@ -1,6 +1,7 @@
 """High-level Score2Audio v2 pipeline orchestrator shared by CLI and MCP server."""
 from __future__ import annotations
 
+from collections import Counter
 import copy
 from fractions import Fraction
 import json
@@ -51,6 +52,7 @@ from score2audio.workspace import (
 from score2audio.xml_score import (
     apply_fallback_tempo,
     expected_playback_quarters,
+    expected_sounding_note_ons,
     read_score_file,
     serialize_score,
     validate_pdf_input,
@@ -180,6 +182,8 @@ def audit_job(
     assign_issue_ids(issues, prefix="ISS")
     assign_issue_ids(advisories, prefix="ADV")
 
+    blocker_count = sum(1 for i in issues if i.severity == "blocker")
+    warning_count = sum(1 for i in issues if i.severity == "warning")
     report = AuditReport(
         score_path=str(score_path),
         score_sha256=sha256_file(score_path),
@@ -192,6 +196,8 @@ def audit_job(
         quality_issues=issues,
         rhythm_advisories=advisories,
         quality_issue_count=len(issues),
+        blocker_count=blocker_count,
+        warning_count=warning_count,
     )
     out_path = write_json_atomic(ws.audits_dir / f"audit-v{manifest.version:03d}.json", report)
     manifest.latest_audit_report = str(out_path.relative_to(ws.root))
@@ -199,6 +205,16 @@ def audit_job(
     manifest.state = "AUDITED"
     ws.save_manifest(manifest)
     return report, out_path
+
+
+def _find_omr_archive(ws: JobWorkspace) -> Path | None:
+    omr_dir = ws.root / "omr-audiveris"
+    if not omr_dir.is_dir():
+        return None
+    for cand in sorted(omr_dir.glob("*.omr")):
+        if cand.is_file() and not cand.is_symlink():
+            return cand
+    return None
 
 
 def pack_job(
@@ -232,6 +248,7 @@ def pack_job(
         out_dir=bundle_dir,
         pdf_path=ws.resolve_rel(manifest.pdf_path, allow_external=True),
         alt_score_path=ws.resolve_internal(manifest.alt_musicxml),
+        omr_archive_path=_find_omr_archive(ws),
         musescore_exe=musescore_exe,
         extra_suspect_measures=extra_suspect_measures,
         create_zip=create_zip,
@@ -310,6 +327,7 @@ def render_and_verify_job(
     fmt: str = "mp3",
     fallback_tempo: int = 88,
     strict: bool = True,
+    fail_on: str = "blocker",
     musescore_exe: str | Path | None = None,
     ffmpeg_exe: str | Path | None = None,
     oracle_path: Path | None = None,
@@ -321,6 +339,8 @@ def render_and_verify_job(
         raise Score2AudioError(ExitCode.INPUT_ERROR, "格式須為 mp3 或 wav。")
     if not 20 <= fallback_tempo <= 300:
         raise Score2AudioError(ExitCode.INPUT_ERROR, "--tempo 須為 20–300 的整數。")
+    if fail_on not in ("blocker", "warning"):
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "--fail-on 須為 blocker 或 warning。")
 
     audit_report, _ = audit_job(ws)
     manifest = ws.load_manifest()
@@ -329,13 +349,23 @@ def render_and_verify_job(
     score_sha = sha256_file(score_path)
     run_dir = ws.new_run_dir("render")
 
-    if strict and audit_report.quality_issue_count > 0:
+    blocking_issues = [
+        i
+        for i in audit_report.quality_issues
+        if i.severity == "blocker" or (fail_on == "warning" and i.severity == "warning")
+    ]
+    if strict and blocking_issues:
+        counts = Counter(i.code for i in blocking_issues)
+        summary_str = "、".join(f"{code}×{cnt}" for code, cnt in sorted(counts.items()))
         vrep = VerificationReport(
             status="needs_review",
             exit_code=ExitCode.AUDIT_OR_OMR_BLOCKED,
             score_sha256=score_sha,
             rhythm_preflight="not_run" if audit_report.needs_rhythm_preflight else "not_needed",
-            error="嚴格模式：仍有未解決的辨識疑點，保留 MusicXML 並停止音訊輸出。",
+            error=(
+                f"嚴格模式（門檻：{fail_on}）：仍有 {len(blocking_issues)} 項阻擋疑點（{summary_str}），"
+                "保留 MusicXML 並停止音訊輸出；若要先產出試聽請使用 --no-strict。"
+            ),
         )
         out_path = write_json_atomic(run_dir / "verification-report.json", vrep)
         manifest.latest_verification = str(out_path.relative_to(ws.root))
@@ -469,11 +499,17 @@ def render_and_verify_job(
             straight_q, sounding_q, has_rep = expected_playback_quarters(root, ns)
             actual_q = Fraction(midi_data["ticks"], midi_data["ticksPerQuarter"])
             ratio = round(float(actual_q / sounding_q), 4) if sounding_q > 0 else None
+            expected_notes = expected_sounding_note_ons(root, ns)
+            actual_notes = len(midi_data["notes"])
+            note_ratio = round(actual_notes / expected_notes, 4) if expected_notes > 0 else None
             midi_check["coverage"] = {
                 "expected_straight_quarters": str(straight_q),
                 "expected_sounding_quarters": str(sounding_q),
                 "actual_midi_quarters": str(actual_q),
                 "sounding_coverage_ratio": ratio,
+                "expected_note_ons": expected_notes,
+                "actual_note_ons": actual_notes,
+                "note_on_coverage_ratio": note_ratio,
                 "has_repeats_or_endings": has_rep,
             }
             if (
@@ -489,6 +525,37 @@ def render_and_verify_job(
                             f"遠低於樂譜預期發聲長度 {float(sounding_q):.1f} 拍"
                             f"（覆蓋率 {(ratio or 0.0) * 100:.1f}%）；"
                             "疑似反覆、房號或跳段異常導致 MuseScore 跳過大段小節。"
+                        ),
+                    }
+                )
+            if (
+                not has_rep
+                and straight_q >= 4
+                and actual_q > straight_q * Fraction(21, 20)
+                and (actual_q - straight_q) >= 2
+            ):
+                midi_check.setdefault("failures", []).append(
+                    {
+                        "kind": "midi.playback_overlength",
+                        "detail": (
+                            f"無反覆記號但 MIDI 實際播放長度達 {float(actual_q):.1f} 拍，"
+                            f"超過樂譜直行長度 {float(straight_q):.1f} 拍"
+                            f"（多出 {float(actual_q - straight_q):.1f} 拍）；"
+                            "疑似多聲部小節超拍或未預期展開。"
+                        ),
+                    }
+                )
+            if (
+                not has_rep
+                and expected_notes >= 12
+                and actual_notes < int(expected_notes * 0.70)
+            ):
+                midi_check.setdefault("failures", []).append(
+                    {
+                        "kind": "midi.note_coverage",
+                        "detail": (
+                            f"MIDI 實際起音數僅 {actual_notes} 個，遠低於樂譜預期發聲起音數 {expected_notes} 個"
+                            f"（覆蓋率 {(note_ratio or 0.0) * 100:.1f}%）；疑似局部靜音、漏播或聲部錯位。"
                         ),
                     }
                 )
@@ -524,6 +591,7 @@ def render_and_verify_job(
             ws.save_manifest(manifest)
             return vrep, out_path
     elif strict and midi_check is not None and midi_check.get("failures"):
+        kinds = "、".join(sorted({str(f.get("kind", "midi")) for f in midi_check["failures"]}))
         vrep = VerificationReport(
             status="playback_mismatch",
             exit_code=ExitCode.AUDIT_OR_OMR_BLOCKED,
@@ -534,7 +602,7 @@ def render_and_verify_job(
             audio_check=audio_check,
             midi_check=midi_check,
             expression_source_issues=expr_issues,
-            error="嚴格模式：MIDI 實際播放拍數明顯短於樂譜預期長度，疑似反覆／房號錯誤導致漏播小節。",
+            error=f"嚴格模式：MIDI 播放覆蓋率驗證未通過（{kinds}），請檢視 midi_check.failures 並修正樂譜。",
         )
         out_path = write_json_atomic(run_dir / "verification-report.json", vrep)
         manifest.latest_verification = str(out_path.relative_to(ws.root))

@@ -5,6 +5,7 @@ import importlib.metadata
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -228,26 +229,75 @@ def locate_tool(
     return None, None
 
 
+_VERSION_ERROR_RE = re.compile(
+    r"(?i)(error in command line|not a valid option|unrecognized option|unknown option|invalid option|usage:|traceback|exception)"
+)
+_AUDIVERIS_VER_RE = re.compile(r"(?i)\b(?:audiveris\s+)?v?(\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9._-]+)?)\b")
+
+
+def _extract_clean_version(tool: str, text: str, returncode: int) -> str | None:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    if tool == "audiveris":
+        # Audiveris logs start with INFO/WARN/ERROR; scan for an explicit version banner
+        for ln in lines:
+            if _VERSION_ERROR_RE.search(ln):
+                continue
+            if re.search(r"(?i)\baudiveris\b", ln):
+                m = _AUDIVERIS_VER_RE.search(ln)
+                if m:
+                    return f"Audiveris {m.group(1)}"
+        if returncode == 0:
+            for ln in lines:
+                if _VERSION_ERROR_RE.search(ln) or ln.startswith(("WARN", "ERROR")):
+                    continue
+                m = _AUDIVERIS_VER_RE.search(ln)
+                if m:
+                    return f"Audiveris {m.group(1)}"
+        return None
+
+    if returncode != 0:
+        return None
+    for ln in lines:
+        if _VERSION_ERROR_RE.search(ln):
+            continue
+        return ln[:120]
+    return None
+
+
 def _probe_version(tool: str, path: Path) -> str | None:
-    flag = "-version" if tool == "ffmpeg" else "--version"
+    if tool == "ffmpeg":
+        candidates = (["-version"],)
+    elif tool == "audiveris":
+        # Audiveris 5.x rejects GNU "--version"; try single-dash "-version" then "-help".
+        candidates = (["-version"], ["-help"])
+    else:
+        candidates = (["--version"],)
+
     env = dict(os.environ)
     if platform.system().lower() == "linux" and tool == "musescore":
         env.setdefault("QT_QPA_PLATFORM", "offscreen")
-    try:
-        proc = subprocess.run(
-            [str(path), flag],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            env=env,
-        )
-        out = (proc.stdout or proc.stderr or "").strip()
-        return out.splitlines()[0][:120] if out else None
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+
+    for flags in candidates:
+        try:
+            proc = subprocess.run(
+                [str(path), *flags],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                env=env,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+        ver = _extract_clean_version(tool, combined, proc.returncode)
+        if ver:
+            return ver
+    return None
 
 
 def _check_optional_packages() -> list[OptionalPackageStatus]:
