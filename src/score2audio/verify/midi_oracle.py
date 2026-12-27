@@ -138,7 +138,7 @@ def summarize_midi(result: dict, expected: dict | None = None) -> dict:
             {"quarter": str(Fraction(t, q)), "bpm": round(b, 3)}
             for t, b in sorted(set(result["tempos"]))
         ],
-        "velocityRange": [min(x[2] for x in notes), max(x[2] for x in notes)],
+        "velocityRange": [min(x[2] for x in notes), max(x[2] for x in notes)] if notes else [],
         "sustainMessages": len(result["pedals"]),
         "quarters": str(Fraction(result["ticks"], q)),
     }

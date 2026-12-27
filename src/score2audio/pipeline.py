@@ -615,6 +615,14 @@ def render_and_verify_job(
     score_path = ws.resolve_internal(manifest.active_musicxml)
     assert score_path is not None
     score_sha = sha256_file(score_path)
+    oracle = read_json_limited(oracle_path) if oracle_path else None
+    provenance = None
+    if oracle is not None and "provenance" in oracle:
+        provenance = oracle["provenance"]
+        if (not isinstance(provenance, dict) or not manifest.pdf_sha256
+                or provenance.get("pdf_sha256") != manifest.pdf_sha256
+                or provenance.get("measure_count") != audit_report.measure_count):
+            raise Score2AudioError(ExitCode.INPUT_ERROR, "Oracle 的 PDF 或小節數與工作不符。")
     run_dir = ws.new_run_dir("render")
 
     blocking_issues = [
@@ -734,7 +742,6 @@ def render_and_verify_job(
             return vrep, out_path
 
     # Export MIDI for playback evidence / coverage / oracle if not already exported
-    oracle = read_json_limited(oracle_path) if oracle_path else None
     midi_check: dict | None = None
     midi_data: dict | None = None
     expr_issues: list[dict] = []
@@ -892,8 +899,16 @@ def render_and_verify_job(
             audio_comp = {"status": "not_compared", "reason": str(exc)}
 
     status = "verified_oracle" if oracle is not None else "preview_ready"
+    level = status
+    if oracle is not None:
+        if provenance and provenance.get("human_confirmed") == audit_report.measure_count:
+            level = "human_verified"
+    elif strict and not audit_report.quality_issues and not audit_report.rhythm_advisories and midi_check:
+        level = "cross_checked" if audit_report.alt_engine_compared else "structure_verified"
     vrep = VerificationReport(
         status=status,  # type: ignore[arg-type]
+        evidence_level=level,  # type: ignore[arg-type]
+        oracle_provenance=provenance,
         exit_code=ExitCode.OK,
         score_sha256=score_sha,
         rhythm_preflight=rhythm_preflight,  # type: ignore[arg-type]

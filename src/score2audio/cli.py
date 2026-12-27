@@ -31,7 +31,9 @@ from score2audio.pipeline import (
     watch_job,
 )
 from score2audio.selftest import run_selftest
-from score2audio.workspace import JobWorkspace, new_job_id
+from score2audio.verify import oracle_builder
+from score2audio.verify.oracle_compare import compare, compare_panel
+from score2audio.workspace import JobWorkspace, new_job_id, read_json_limited, write_json_atomic
 
 
 def _emit(payload: dict, as_json: bool) -> None:
@@ -46,6 +48,87 @@ def _emit(payload: dict, as_json: bool) -> None:
 @click.version_option(__version__, prog_name="score2audio")
 def cli() -> None:
     """Score2Audio v2: local-first sheet music PDF -> MusicXML -> verified audio CLI."""
+
+
+class OracleGroup(click.Group):
+    def invoke(self, ctx: click.Context):
+        try:
+            return super().invoke(ctx)
+        except (ValueError, KeyError, OSError) as exc:
+            raise click.UsageError(str(exc)) from exc
+
+
+@cli.group(cls=OracleGroup)
+def oracle() -> None:
+    """Prepare and verify independent PDF readings."""
+
+
+@oracle.command("prepare")
+@click.argument("pdf", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--out", required=True, type=click.Path(path_type=Path))
+@click.option("--json", "as_json", is_flag=True)
+def oracle_prepare(pdf: Path, out: Path, as_json: bool) -> None:
+    """Create source-only crops and a blank reading.json."""
+    _emit(oracle_builder.prepare(pdf, out), as_json)
+
+
+@oracle.command("import")
+@click.argument("root", type=click.Path(path_type=Path))
+@click.argument("reading", type=click.Path(path_type=Path))
+@click.option("--json", "as_json", is_flag=True)
+def oracle_import(root: Path, reading: Path, as_json: bool) -> None:
+    """Snapshot an independently authored reading (including partial drafts)."""
+    _emit(oracle_builder.import_reading(root, reading), as_json)
+
+
+@oracle.command("audit")
+@click.argument("root", type=click.Path(path_type=Path))
+@click.option("--measure", multiple=True, type=click.IntRange(min=1))
+@click.option("--json", "as_json", is_flag=True)
+def oracle_audit(root: Path, measure: tuple[int, ...], as_json: bool) -> None:
+    """Check coverage, confidence, rhythm and ties."""
+    report = oracle_builder.audit(oracle_builder.load_reading(root), set(measure))
+    _emit(report, as_json)
+    if report["status"] != "ready":
+        sys.exit(ExitCode.AUDIT_OR_OMR_BLOCKED)
+
+
+@oracle.command("compile")
+@click.argument("root", type=click.Path(path_type=Path))
+@click.option("--format", "version", type=click.Choice(["v1", "v2"]), default="v1")
+@click.option("--json", "as_json", is_flag=True)
+def oracle_compile(root: Path, version: str, as_json: bool) -> None:
+    """Compile a complete reviewed reading into oracle.json for render --oracle."""
+    result = oracle_builder.compile_reading(root, version)
+    path = write_json_atomic(root / "oracle.json", result)
+    _emit({"oracle": str(path), "noteOns": len(result["noteOns"]), **result["provenance"]}, as_json)
+
+
+@oracle.command("compare")
+@click.argument("root", type=click.Path(path_type=Path))
+@click.argument("midi", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--measure", multiple=True, type=click.IntRange(min=1), help="1-based ordinal, repeatable.")
+@click.option("--format", "version", type=click.Choice(["v1", "v2"]), default="v1")
+@click.option("--job", type=click.Path(path_type=Path), help="Add recognized and patched crops to panel.")
+@click.option("--panel", is_flag=True, help="Create a local HTML comparison.")
+@click.option("--json", "as_json", is_flag=True)
+def oracle_compare(root: Path, midi: Path, measure: tuple[int, ...], version: str,
+                   job: Path | None, panel: bool, as_json: bool) -> None:
+    """Compare MIDI against the imported reading. Scoped checks verify attacks only."""
+    snapshot = read_json_limited(root / "current.json")
+    reading = oracle_builder.load_reading(root, snapshot=snapshot)
+    report = compare(reading, midi, set(measure), version)
+    report["provenance"] = {**snapshot, "pdf_sha256": reading.pdf_sha256}
+    if panel or job:
+        html = compare_panel(root, reading, report, job)
+        path = root / "comparison.html"
+        path.write_text(html, encoding="utf-8")
+        report["panel"] = str(path)
+    report["report"] = str(root / "comparison.json")
+    write_json_atomic(root / "comparison.json", report)
+    _emit(report, as_json)
+    if report["status"] == "playback_mismatch":
+        sys.exit(ExitCode.AUDIT_OR_OMR_BLOCKED)
 
 
 @cli.command()
@@ -577,7 +660,7 @@ def gui(
 
 
 @cli.command()
-@click.argument("kind", type=click.Choice(["patch", "bundle", "audit", "verification"]))
+@click.argument("kind", type=click.Choice(["patch", "bundle", "audit", "verification", "reading"]))
 def schema(kind: str) -> None:
     """Print JSON Schema for Score2Audio v2 data contracts."""
     mapping = {
@@ -585,6 +668,7 @@ def schema(kind: str) -> None:
         "bundle": IssueBundleV1,
         "audit": AuditReport,
         "verification": VerificationReport,
+        "reading": oracle_builder.Reading,
     }
     click.echo(json.dumps(mapping[kind].model_json_schema(), ensure_ascii=False, indent=2))
 

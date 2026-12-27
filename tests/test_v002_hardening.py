@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from PIL import Image
@@ -173,7 +174,8 @@ class TestV002Hardening(unittest.TestCase):
                 fake_aud.chmod(0o755)
                 self.assertEqual(_probe_version("audiveris", fake_aud), "Audiveris 5.11.0")
 
-    def test_p1_crop_status_partial_and_omr_archive_fallback(self) -> None:
+    @patch("score2audio.bundle.packer._render_musescore_crops", return_value={})
+    def test_p1_crop_status_partial_and_omr_archive_fallback(self, _render) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             score = d / "overflow.musicxml"
@@ -186,7 +188,6 @@ class TestV002Hardening(unittest.TestCase):
             bundle_dir1 = d / "bundle-partial"
             crops_dir1 = bundle_dir1 / "crops"
             crops_dir1.mkdir(parents=True, exist_ok=True)
-            # Pre-create only rendered crop via monkeypatch-free fallback check:
             # With no musescore_exe & no pdf & no .omr -> unavailable with note
             b_unavail, _, _ = build_issue_bundle(
                 job_id="test-job",
