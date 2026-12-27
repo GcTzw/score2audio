@@ -463,3 +463,52 @@ def voice_durations_in_measure(
             dur = _safe_int_duration(child.findtext(ns + "duration"))
             totals[voice] = totals.get(voice, Fraction(0)) + Fraction(dur, div)
     return totals
+
+
+def voice_timeline_ends_in_measure(
+    measure: ET.Element,
+    ns: str,
+    divisions: int,
+) -> dict[str, Fraction]:
+    """Compute each voice's furthest quarter-note end position tracking `<backup>` and `<forward>`."""
+    events, _ = extract_measure_events(measure, ns, divisions)
+    ends: dict[str, Fraction] = {}
+    for ev in events:
+        if ev.grace:
+            continue
+        end_pos = ev.onset + ev.duration
+        prev = ends.get(ev.voice)
+        if prev is None or end_pos > prev:
+            ends[ev.voice] = end_pos
+    return ends
+
+
+def expected_playback_quarters(root: ET.Element, ns: str) -> tuple[Fraction, Fraction, bool]:
+    """Estimate straight-through quarter-note length, last sounding note end, and repeat/ending presence."""
+    states = iter_measure_states(root, ns)
+    straight_total = Fraction(0)
+    last_sounding_end = Fraction(0)
+    for st in states:
+        events, _ = extract_measure_events(st.element, ns, st.divisions, ordinal=st.ordinal)
+        actual_span = max((ev.onset + ev.duration for ev in events if not ev.grace), default=Fraction(0))
+        if actual_span <= 0:
+            bar_len = st.expected_quarters
+        elif st.implicit or st.number == "0" or actual_span < st.expected_quarters:
+            bar_len = actual_span
+        else:
+            bar_len = st.expected_quarters
+
+        sounding_in_bar = max(
+            (ev.onset + ev.duration for ev in events if not ev.grace and ev.midi_pitch is not None),
+            default=Fraction(0),
+        )
+        if sounding_in_bar > 0:
+            capped_sound = min(sounding_in_bar, bar_len)
+            last_sounding_end = straight_total + capped_sound
+        straight_total += bar_len
+
+    has_repeats_or_endings = any(True for _ in root.iter(ns + "repeat")) or any(
+        True for _ in root.iter(ns + "ending")
+    )
+    return straight_total, last_sounding_end, has_repeats_or_endings
+

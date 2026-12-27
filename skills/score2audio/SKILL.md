@@ -65,7 +65,7 @@ score2audio apply "<job_dir>" --patch "<patch_file>" --min-confidence 0.85 --jso
 score2audio semantics "<job_dir>" --json
 ```
 Inspect the structured semantics summary:
-- Check `repeats_and_endings`: verify forward/backward repeats and 1st/2nd endings are properly paired.
+- Check `repeats_and_endings`: verify forward/backward repeats and 1st/2nd endings are properly paired. To remove a spurious OMR ending/repeat while keeping final barlines intact, emit `set_repeat_or_ending` with a `before` lock (e.g. `before: {"location": "left", "ending_number": "1", "ending_type": "start"}`) and `after: {"location": "left", "remove_ending": true}` (or `"remove_repeat": true`).
 - Check `tempo_marks`: verify explicit printed tempos are present and placed at the intended measures.
 - Check `dynamic_like_lyrics`: confirm lyrics such as `"ff"` or `"mp"` were not misclassified as dynamics.
 - Check `unprinted_dynamic_overrides`: flag any hidden `sound@dynamics` overrides not backed by printed score markings.
@@ -79,6 +79,7 @@ score2audio render "<job_dir>" --format mp3 --strict --json
 - Pass `--oracle "<oracle.json>"` only when an independent hand-authored playback oracle exists.
 - Pass `--reference-audio "<local_recording>"` only when the user supplies a licensed local audio file.
 - If `rhythm_preflight == "blocked"`, inspect the MuseScore preflight log and affected tuplet measures (`TUPLET_SCOPE_REVIEW`), pack crops, and either propose a targeted tuplet patch or hand off to the user.
+- If `status == "playback_mismatch"` with `midi.playback_coverage`, MuseScore played far fewer quarters than the score's expected sounding length — inspect `repeats_and_endings`, remove spurious endings/repeats, and re-render.
 - If `suspect_measures_from_audio` is non-empty (from A2 acoustic comparison), run `score2audio pack "<job_dir>" --extra-measure <m1> ... --json` once to visually inspect those exact measures for register (`8va`) or missing-note errors, without ever copying notes blindly from the recording.
 
 ## Final Report Format to User

@@ -562,9 +562,82 @@ def _apply_single_op(
         return touched_rhythm
 
     if op.op == "set_repeat_or_ending":
-        loc = str(after.get("location", "right"))
+        before = op.before or {}
+        loc = str(after.get("location") or before.get("location") or "right").strip()
         if loc not in ("left", "right"):
             raise ValueError("barline location 須為 left 或 right。")
+
+        action = str(after.get("action") or "").strip().lower()
+        remove_ending = bool(after.get("remove_ending", False)) or (
+            action == "remove" and ("ending_number" in before or "ending_type" in before)
+        )
+        remove_repeat = bool(after.get("remove_repeat", False)) or (
+            action == "remove" and "repeat" in before
+        )
+
+        if remove_ending or remove_repeat:
+            matching_barlines = [
+                bl for bl in bar.findall(ns + "barline") if (bl.attrib.get("location") or "right") == loc
+            ]
+            if not matching_barlines:
+                raise ValueError(f"第 {m_ord} 小節的 {loc} 小節線找不到可移除的反覆或房號標記。")
+
+            removed_any = False
+            if remove_ending:
+                exp_num = str(before["ending_number"]).strip() if "ending_number" in before else None
+                exp_type = str(before["ending_type"]).strip() if "ending_type" in before else None
+                found_ending = False
+                for bl in matching_barlines:
+                    for end_el in list(bl.findall(ns + "ending")):
+                        cur_num = (end_el.attrib.get("number") or "").strip()
+                        cur_type = (end_el.attrib.get("type") or "").strip()
+                        if exp_num is not None and cur_num != exp_num:
+                            continue
+                        if exp_type is not None and cur_type != exp_type:
+                            continue
+                        bl.remove(end_el)
+                        found_ending = True
+                        removed_any = True
+                if not found_ending:
+                    raise ValueError(
+                        f"第 {m_ord} 小節（{loc}）找不到符合 before 鎖定的房號標記"
+                        f"（number={exp_num or '*'}, type={exp_type or '*'}）。"
+                    )
+
+            if remove_repeat:
+                exp_rep = str(before["repeat"]).strip() if "repeat" in before else None
+                found_rep = False
+                for bl in matching_barlines:
+                    for rep_el in list(bl.findall(ns + "repeat")):
+                        cur_dir = (rep_el.attrib.get("direction") or "").strip()
+                        if exp_rep is not None and cur_dir != exp_rep:
+                            continue
+                        bl.remove(rep_el)
+                        found_rep = True
+                        removed_any = True
+                if not found_rep:
+                    raise ValueError(
+                        f"第 {m_ord} 小節（{loc}）找不到符合 before 鎖定的反覆標記（direction={exp_rep or '*'}）。"
+                    )
+
+            if not removed_any:
+                raise ValueError("移除操作未變更任何小節線標記。")
+
+            # Clean up barline container only if empty or carrying solely a regular bar-style;
+            # preserve light-heavy final barlines, fermatas, or other notations.
+            for bl in matching_barlines:
+                children = list(bl)
+                if not children or (
+                    len(children) == 1
+                    and split_ns(children[0].tag)[1] == "bar-style"
+                    and (children[0].text or "").strip().lower() == "regular"
+                ):
+                    bar.remove(bl)
+            return touched_rhythm
+
+        if "repeat" not in after and "ending_number" not in after:
+            raise ValueError("set_repeat_or_ending 須指定 repeat、ending_number，或 remove_ending/remove_repeat。")
+
         barline = ET.Element(ns + "barline", {"location": loc})
         if "repeat" in after:
             rep_dir = str(after["repeat"])

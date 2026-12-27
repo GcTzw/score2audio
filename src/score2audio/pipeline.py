@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from fractions import Fraction
 import json
 from pathlib import Path
 import shutil
@@ -11,7 +12,13 @@ from score2audio.adapters.ffmpeg import FFmpegAdapter
 from score2audio.adapters.musescore import MuseScoreAdapter, validate_audio_file, validate_midi_file
 from score2audio.adapters.omr import build_omr_adapter
 from score2audio.audit.compare import compare_scores
-from score2audio.audit.rules import assign_issue_ids, inspect_quality, inspect_rhythm
+from score2audio.audit.rules import (
+    assign_issue_ids,
+    inspect_measure_duration_overflows,
+    inspect_quality,
+    inspect_repeats_and_endings,
+    inspect_rhythm,
+)
 from score2audio.audit.semantics import summarize_semantics
 from score2audio.audit.vector_ref import extract_vector_reference
 from score2audio.bundle.packer import build_issue_bundle
@@ -43,6 +50,7 @@ from score2audio.workspace import (
 )
 from score2audio.xml_score import (
     apply_fallback_tempo,
+    expected_playback_quarters,
     read_score_file,
     serialize_score,
     validate_pdf_input,
@@ -158,6 +166,8 @@ def audit_job(
 
     q_res = inspect_quality(root, ns, reference_path=ref_path, source_pdf=pdf_path)
     issues = list(q_res.issues)
+    issues.extend(inspect_repeats_and_endings(root, ns))
+    issues.extend(inspect_measure_duration_overflows(root, ns))
 
     alt_path = Path(compare_score) if compare_score else ws.resolve_internal(manifest.alt_musicxml)
     alt_compared = False
@@ -425,13 +435,13 @@ def render_and_verify_job(
             ws.save_manifest(manifest)
             return vrep, out_path
 
-    # Export MIDI for playback evidence / oracle if not already exported
+    # Export MIDI for playback evidence / coverage / oracle if not already exported
     oracle = read_json_limited(oracle_path) if oracle_path else None
     midi_check: dict | None = None
     midi_data: dict | None = None
     expr_issues: list[dict] = []
     midi_error: str | None = None
-    if midi_path is None and (oracle is not None or reference_audio is not None):
+    if midi_path is None and (oracle is not None or reference_audio is not None or strict):
         cand_mid = run_dir / "performance.mid"
         try:
             ms.export(
@@ -456,6 +466,32 @@ def render_and_verify_job(
             midi_path = None
         else:
             midi_check = summarize_midi(midi_data, oracle)
+            straight_q, sounding_q, has_rep = expected_playback_quarters(root, ns)
+            actual_q = Fraction(midi_data["ticks"], midi_data["ticksPerQuarter"])
+            ratio = round(float(actual_q / sounding_q), 4) if sounding_q > 0 else None
+            midi_check["coverage"] = {
+                "expected_straight_quarters": str(straight_q),
+                "expected_sounding_quarters": str(sounding_q),
+                "actual_midi_quarters": str(actual_q),
+                "sounding_coverage_ratio": ratio,
+                "has_repeats_or_endings": has_rep,
+            }
+            if (
+                sounding_q >= 4
+                and actual_q < sounding_q * Fraction(4, 5)
+                and (sounding_q - actual_q) >= 2
+            ):
+                midi_check.setdefault("failures", []).append(
+                    {
+                        "kind": "midi.playback_coverage",
+                        "detail": (
+                            f"MIDI 實際播放長度僅 {float(actual_q):.1f} 拍（四分音符），"
+                            f"遠低於樂譜預期發聲長度 {float(sounding_q):.1f} 拍"
+                            f"（覆蓋率 {(ratio or 0.0) * 100:.1f}%）；"
+                            "疑似反覆、房號或跳段異常導致 MuseScore 跳過大段小節。"
+                        ),
+                    }
+                )
 
     if oracle is not None:
         # A successful audio export is not evidence that the independent MIDI
@@ -487,6 +523,24 @@ def render_and_verify_job(
             manifest.state = "NEEDS_HUMAN_REVIEW"
             ws.save_manifest(manifest)
             return vrep, out_path
+    elif strict and midi_check is not None and midi_check.get("failures"):
+        vrep = VerificationReport(
+            status="playback_mismatch",
+            exit_code=ExitCode.AUDIT_OR_OMR_BLOCKED,
+            score_sha256=score_sha,
+            rhythm_preflight=rhythm_preflight,  # type: ignore[arg-type]
+            audio_path=str(final_audio.relative_to(ws.root)),
+            midi_path=str(midi_path.relative_to(ws.root)) if midi_path else None,
+            audio_check=audio_check,
+            midi_check=midi_check,
+            expression_source_issues=expr_issues,
+            error="嚴格模式：MIDI 實際播放拍數明顯短於樂譜預期長度，疑似反覆／房號錯誤導致漏播小節。",
+        )
+        out_path = write_json_atomic(run_dir / "verification-report.json", vrep)
+        manifest.latest_verification = str(out_path.relative_to(ws.root))
+        manifest.state = "NEEDS_HUMAN_REVIEW"
+        ws.save_manifest(manifest)
+        return vrep, out_path
 
     # Optional A2 reference audio comparison + suspect measure reverse lookup
     audio_comp: dict | None = None

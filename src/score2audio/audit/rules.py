@@ -15,6 +15,7 @@ from score2audio.xml_score import (
     iter_measure_states,
     split_ns,
     voice_durations_in_measure,
+    voice_timeline_ends_in_measure,
 )
 
 MAX_REFERENCE_BYTES = 1024 * 1024
@@ -201,14 +202,24 @@ def inspect_unprinted_dynamics(root: ET.Element, ns: str) -> list[Issue]:
 
 
 def inspect_measure_duration_overflows(root: ET.Element, ns: str) -> list[Issue]:
-    """Flag measures where any voice strictly exceeds the active time signature length."""
-    advisories: list[Issue] = []
+    """Flag measures where any voice exceeds the active time signature (by note sum or backup/forward timeline end)."""
+    issues: list[Issue] = []
     for st in iter_measure_states(root, ns):
         totals = voice_durations_in_measure(st.element, ns, st.divisions)
+        ends = voice_timeline_ends_in_measure(st.element, ns, st.divisions)
         expected = st.expected_quarters
-        for voice, total in sorted(totals.items()):
-            if total > expected:
-                advisories.append(
+        voices = sorted(set(totals) | set(ends))
+        for voice in voices:
+            total = totals.get(voice, Fraction(0))
+            end_pos = ends.get(voice, Fraction(0))
+            effective = max(total, end_pos)
+            if effective > expected:
+                extra_note = (
+                    f"（含 forward/backup 時間軸終點達 {end_pos} 拍，音符累加 {total} 拍）"
+                    if end_pos > total
+                    else f"（總時值 {total} 拍）"
+                )
+                issues.append(
                     Issue(
                         code="MEASURE_DURATION_OVERFLOW",
                         severity="warning",
@@ -217,12 +228,137 @@ def inspect_measure_duration_overflows(root: ET.Element, ns: str) -> list[Issue]
                         page=st.page,
                         voice=voice,
                         detail=(
-                            f"第 {st.ordinal} 個小節聲線 {voice} 總時值 {total} 拍（四分音符）"
-                            f"超過拍號 {st.beats}/{st.beat_type}（{expected} 拍）。"
+                            f"第 {st.ordinal} 個小節（印刷 {st.number}）聲線 {voice} "
+                            f"超過拍號 {st.beats}/{st.beat_type}（{expected} 拍）{extra_note}。"
                         ),
                     )
                 )
-    return advisories
+    return issues
+
+
+def inspect_repeats_and_endings(root: ET.Element, ns: str) -> list[Issue]:
+    """Detect orphaned, unclosed, overlapping, or repeat-less `<ending>` / `<repeat>` structures."""
+    issues: list[Issue] = []
+    states = iter_measure_states(root, ns)
+    total_repeats = sum(1 for _ in root.iter(ns + "repeat"))
+    # open_ending: (ending_number, start_ordinal, start_label, start_page, saw_backward_repeat)
+    open_ending: tuple[str, int, str, int, bool] | None = None
+    flagged_ordinals: set[tuple[int, str]] = set()
+
+    def _emit(ordinal: int, label: str, page: int, tag: str, detail: str) -> None:
+        key = (ordinal, tag)
+        if key in flagged_ordinals:
+            return
+        flagged_ordinals.add(key)
+        issues.append(
+            Issue(
+                code="REPEAT_ENDING_STRUCTURE",
+                severity="blocker",
+                measure=label,
+                measure_ordinal=ordinal,
+                page=page,
+                detail=detail,
+            )
+        )
+
+    for st in states:
+        barlines = st.element.findall(ns + "barline")
+        # Order left barlines before right barlines within the same measure
+        ordered = sorted(
+            barlines,
+            key=lambda b: 0 if (b.attrib.get("location") or "right") == "left" else 1,
+        )
+        for bl in ordered:
+            rep = bl.find(ns + "repeat")
+            rep_dir = rep.attrib.get("direction") if rep is not None else None
+            if rep_dir == "backward" and open_ending is not None:
+                open_ending = (
+                    open_ending[0],
+                    open_ending[1],
+                    open_ending[2],
+                    open_ending[3],
+                    True,
+                )
+
+            end = bl.find(ns + "ending")
+            if end is None:
+                continue
+            e_num = (end.attrib.get("number") or "?").strip()
+            e_type = (end.attrib.get("type") or "").strip()
+
+            if e_type == "start":
+                if open_ending is not None:
+                    o_num, o_ord, o_lbl, o_page, _ = open_ending
+                    _emit(
+                        o_ord,
+                        o_lbl,
+                        o_page,
+                        "unclosed",
+                        f"第 {o_ord} 個小節（印刷 {o_lbl}）開啟的第 {o_num} 房未閉合，"
+                        f"即於第 {st.ordinal} 個小節開啟第 {e_num} 房。",
+                    )
+                open_ending = (e_num, st.ordinal, st.number, st.page, rep_dir == "backward")
+                if total_repeats == 0:
+                    _emit(
+                        st.ordinal,
+                        st.number,
+                        st.page,
+                        "no_repeat_start",
+                        f"第 {st.ordinal} 個小節（印刷 {st.number}）標記了第 {e_num} 房起點，"
+                        "但全曲沒有任何反覆記號（repeat）；疑似 OMR 誤辨，可能導致 MuseScore 跳過大段小節。",
+                    )
+            elif e_type in ("stop", "discontinue"):
+                if open_ending is None:
+                    _emit(
+                        st.ordinal,
+                        st.number,
+                        st.page,
+                        "stray_close",
+                        f"第 {st.ordinal} 個小節（印刷 {st.number}）出現孤立的第 {e_num} 房結束（{e_type}），"
+                        "前面沒有對應起點。",
+                    )
+                else:
+                    o_num, o_ord, o_lbl, o_page, saw_back = open_ending
+                    if o_num != e_num:
+                        _emit(
+                            st.ordinal,
+                            st.number,
+                            st.page,
+                            "mismatch_close",
+                            f"第 {st.ordinal} 個小節（印刷 {st.number}）結束第 {e_num} 房，"
+                            f"但先前於第 {o_ord} 個小節開啟的是第 {o_num} 房。",
+                        )
+                    if total_repeats == 0:
+                        _emit(
+                            st.ordinal,
+                            st.number,
+                            st.page,
+                            "no_repeat_close",
+                            f"第 {st.ordinal} 個小節（印刷 {st.number}）標記了第 {e_num} 房結束（{e_type}），"
+                            "但全曲沒有任何反覆記號（repeat）；疑似 OMR 誤辨。",
+                        )
+                    elif e_type == "stop" and o_num == "1" and not saw_back:
+                        _emit(
+                            st.ordinal,
+                            st.number,
+                            st.page,
+                            "missing_backward_repeat",
+                            f"第 {st.ordinal} 個小節（印刷 {st.number}）結束第 1 房，"
+                            "但區段內缺少向後反覆記號（repeat backward），播放可能跳段或錯亂。",
+                        )
+                    open_ending = None
+
+    if open_ending is not None:
+        o_num, o_ord, o_lbl, o_page, _ = open_ending
+        _emit(
+            o_ord,
+            o_lbl,
+            o_page,
+            "unclosed_eof",
+            f"第 {o_ord} 個小節（印刷 {o_lbl}）開啟的第 {o_num} 房直到曲末皆未閉合。",
+        )
+
+    return issues
 
 
 @dataclass
