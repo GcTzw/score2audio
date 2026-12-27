@@ -430,6 +430,7 @@ def render_and_verify_job(
     midi_check: dict | None = None
     midi_data: dict | None = None
     expr_issues: list[dict] = []
+    midi_error: str | None = None
     if midi_path is None and (oracle is not None or reference_audio is not None):
         cand_mid = run_dir / "performance.mid"
         try:
@@ -443,14 +444,30 @@ def render_and_verify_job(
             )
             validate_midi_file(cand_mid)
             midi_path = cand_mid
-        except Score2AudioError:
+        except Score2AudioError as exc:
+            midi_error = exc.message
             midi_path = None
 
     if midi_path is not None and midi_path.is_file():
-        midi_data = read_midi(midi_path)
-        midi_check = summarize_midi(midi_data, oracle)
+        try:
+            midi_data = read_midi(midi_path)
+        except (ValueError, OSError) as exc:
+            midi_error = str(exc)
+            midi_path = None
+        else:
+            midi_check = summarize_midi(midi_data, oracle)
 
     if oracle is not None:
+        # A successful audio export is not evidence that the independent MIDI
+        # oracle was evaluated. Missing or invalid MIDI must fail closed.
+        if midi_check is None:
+            midi_check = {
+                "verification": "independent oracle not evaluated",
+                "failures": [{
+                    "kind": "midi.unavailable",
+                    "detail": midi_error or "MIDI 證據缺失，無法執行獨立驗收。",
+                }],
+            }
         expr_issues = source_expression_issues(score_path, oracle)
         if (midi_check and midi_check.get("failures")) or expr_issues:
             vrep = VerificationReport(
