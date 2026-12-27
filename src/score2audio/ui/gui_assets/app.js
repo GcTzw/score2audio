@@ -12,7 +12,38 @@
     selectedMainFile: null,
     doctor: null,
     busy: false,
+    watchTimer: null,
+    lastWatchKey: null,
   };
+
+  function clearWatchTimer() {
+    if (state.watchTimer) {
+      clearTimeout(state.watchTimer);
+      state.watchTimer = null;
+    }
+  }
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "readonly");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (_) {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -160,8 +191,10 @@
   }
 
   function showIngestView() {
+    clearWatchTimer();
     state.activeJobId = null;
     state.activeJob = null;
+    state.lastWatchKey = null;
     document.getElementById("viewIngest").classList.remove("hidden");
     document.getElementById("viewJob").classList.add("hidden");
     renderJobList();
@@ -308,6 +341,9 @@
       document.getElementById("auditSummaryText").textContent = "尚未執行稽核。";
     }
 
+    // Watch panel
+    renderWatchStatus(detail);
+
     // Semantics
     const semBox = document.getElementById("semanticsBox");
     if (detail.semantics) {
@@ -332,7 +368,11 @@
     if (v && v.audio_path) {
       const audioUrl = `/api/jobs/${encodeURIComponent(detail.job_id)}/file?path=${encodeURIComponent(v.audio_path)}`;
       const player = document.getElementById("audioPlayer");
-      player.src = audioUrl;
+      const versionedAudioUrl = `${audioUrl}&v=${encodeURIComponent(String(m.version))}`;
+      if (player.getAttribute("data-src-key") !== versionedAudioUrl) {
+        player.setAttribute("data-src-key", versionedAudioUrl);
+        player.src = versionedAudioUrl;
+      }
 
       const dlAudio = document.getElementById("linkDownloadAudio");
       dlAudio.href = `${audioUrl}&download=1`;
@@ -365,10 +405,150 @@
       audioStage.classList.add("hidden");
       renderBox.classList.add("hidden");
     }
+
+    renderA2Comparison(detail);
+  }
+
+  function renderWatchStatus(detail) {
+    const w = detail.watch || {};
+    const panel = document.getElementById("watchPanel");
+    const badge = document.getElementById("watchStatusBadge");
+    const stopBtn = document.getElementById("btnStopWatch");
+    const detailEl = document.getElementById("watchStatusDetail");
+
+    panel.classList.toggle("watching", Boolean(w.active));
+    if (w.active) {
+      badge.className = "badge ok";
+      badge.textContent = `● 監聽中（已觸發 ${w.events_count || 0} 次）`;
+      stopBtn.classList.remove("hidden");
+    } else {
+      badge.className = "badge";
+      badge.textContent = "未監聽";
+      stopBtn.classList.add("hidden");
+    }
+
+    const parts = [];
+    if (w.edit_file_rel) parts.push(`監聽檔：${w.edit_file_rel}`);
+    if (w.last_error) {
+      parts.push(`錯誤：${w.last_error}`);
+    } else if (w.last_event) {
+      parts.push(`最新狀態：${w.last_event}`);
+    }
+    detailEl.textContent = parts.join(" · ");
+
+    const watchKey = `${detail.job_id}:${detail.manifest.version}:${w.events_count || 0}:${w.last_error || ""}`;
+    state.lastWatchKey = watchKey;
+
+    clearWatchTimer();
+    if (w.active) {
+      scheduleWatchPoll(detail.job_id);
+    }
+  }
+
+  function scheduleWatchPoll(jobId) {
+    clearWatchTimer();
+    state.watchTimer = setTimeout(async () => {
+      if (state.activeJobId !== jobId) return;
+      if (state.busy) {
+        scheduleWatchPoll(jobId);
+        return;
+      }
+      try {
+        const latest = await apiGet(`/api/jobs/${encodeURIComponent(jobId)}`);
+        if (state.activeJobId !== jobId) return;
+        const w = latest.watch || {};
+        const nextKey = `${latest.job_id}:${latest.manifest.version}:${w.events_count || 0}:${w.last_error || ""}`;
+        if (nextKey !== state.lastWatchKey) {
+          await loadJobs();
+          renderJobDetail(latest);
+          if (w.last_error) {
+            showToast(w.last_error, true);
+          } else if (w.last_event) {
+            showToast(w.last_event);
+          }
+          return;
+        }
+        if (w.active) {
+          scheduleWatchPoll(jobId);
+        } else {
+          renderWatchStatus(latest);
+        }
+      } catch (_) {
+        if (state.activeJobId === jobId) {
+          scheduleWatchPoll(jobId);
+        }
+      }
+    }, 2000);
+  }
+
+  function renderA2Comparison(detail) {
+    const box = document.getElementById("a2Stage");
+    box.replaceChildren();
+    const v = detail.verification;
+    const comp = v && v.audio_comparison;
+    if (!comp) {
+      box.classList.add("hidden");
+      return;
+    }
+
+    const head = el("div", "a2-stage-head");
+    head.appendChild(el("h4", "", "參考音訊聲學比對（A2 診斷報告）"));
+    if (comp.status === "not_compared") {
+      head.appendChild(el("span", "badge warning", "未執行比對"));
+      box.appendChild(head);
+      box.appendChild(el("p", "muted", comp.reason || "無法執行參考音訊比對（請確認已安裝 audio-review 選配套件）。"));
+      box.classList.remove("hidden");
+      return;
+    }
+
+    const reviewReq = Boolean(comp.alignment_review_required);
+    head.appendChild(
+      el("span", "badge " + (reviewReq ? "warning" : "ok"), reviewReq ? "建議人工複檢" : "聲學對齊良好")
+    );
+    box.appendChild(head);
+
+    const fmtPct = (x) => (typeof x === "number" ? `${(x * 100).toFixed(1)}%` : "-");
+    const fmtSec = (x) => (typeof x === "number" ? `${x.toFixed(2)}s` : "-");
+    const strip = el("div", "metric-strip");
+    const pairs = [
+      ["和聲相似度（Chroma）", fmtPct(comp.aligned_chroma_similarity)],
+      ["音域音高相似度", fmtPct(comp.aligned_pitch_energy_similarity)],
+      ["有效重疊比例", fmtPct(comp.active_overlap_fraction)],
+      ["時間誤差 P95", fmtSec(comp.timing_offset_abs_p95_sec)],
+    ];
+    for (const [label, val] of pairs) {
+      const m = el("div", "metric-box");
+      m.appendChild(el("div", "metric-label", label));
+      m.appendChild(el("div", "metric-val", val));
+      strip.appendChild(m);
+    }
+    box.appendChild(strip);
+
+    const suspects = Array.isArray(v.suspect_measures_from_audio) ? v.suspect_measures_from_audio : [];
+    const chipRow = el("div", "measure-chips");
+    if (suspects.length) {
+      chipRow.appendChild(el("span", "muted", "A2 反推可疑小節："));
+      for (const mNum of suspects) {
+        chipRow.appendChild(el("span", "measure-chip", `第 ${mNum} 小節`));
+      }
+      const btnRepack = el("button", "btn secondary sm", "針對這些小節補切雙邊裁圖");
+      btnRepack.type = "button";
+      btnRepack.addEventListener("click", () => handlePack(suspects));
+      chipRow.appendChild(btnRepack);
+    } else {
+      chipRow.appendChild(el("span", "muted", "未偵測到明顯的音域偏移或覆蓋缺口小節。"));
+    }
+    box.appendChild(chipRow);
+
+    if (Array.isArray(comp.warnings) && comp.warnings.length) {
+      box.appendChild(el("p", "a2-warning-note", `提示：${comp.warnings[0]}`));
+    }
+    box.classList.remove("hidden");
   }
 
   async function selectJob(jobId) {
     try {
+      clearWatchTimer();
       const detail = await apiGet(`/api/jobs/${encodeURIComponent(jobId)}`);
       renderJobDetail(detail);
     } catch (err) {
@@ -450,17 +630,133 @@
     }
   }
 
-  async function handlePack() {
+  async function handlePack(extraMeasures = null) {
     if (!state.activeJobId || state.busy) return;
     try {
-      const task = await apiPostJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/pack`, {});
+      const payload = Array.isArray(extraMeasures) && extraMeasures.length
+        ? { extra_suspect_measures: extraMeasures }
+        : {};
+      const task = await apiPostJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/pack`, payload);
       const detail = await pollTask(task.task_id);
       await loadJobs();
       renderJobDetail(detail);
-      showToast("已產生雙邊裁圖、AI 檢核包與離線審核頁！");
+      if (Array.isArray(extraMeasures) && extraMeasures.length) {
+        showToast(`已針對第 ${extraMeasures.join("、")} 小節補切雙邊裁圖！`);
+        document.getElementById("cardAudit").scrollIntoView({ behavior: "smooth", block: "start" });
+      } else {
+        showToast("已產生雙邊裁圖、AI 檢核包與離線審核頁！");
+      }
     } catch (err) {
       setBanner(false);
       showToast(`產生檢核包失敗：${err.message}`, true);
+    }
+  }
+
+  async function fetchAiAssistant() {
+    if (!state.activeJobId) return null;
+    return apiGet(`/api/jobs/${encodeURIComponent(state.activeJobId)}/ai-assistant`);
+  }
+
+  async function handleCopyAiPrompt() {
+    if (!state.activeJobId) return;
+    try {
+      const data = await fetchAiAssistant();
+      if (!data) return;
+      const copied = await copyTextToClipboard(data.prompt_text);
+      if (copied) {
+        const tip = data.has_zip
+          ? "已複製 AI 審譜提示詞！請連同 ai-review-pack.zip 貼給您的訂閱 AI。"
+          : "已複製 AI 審譜提示詞！（建議先於第 2 步下載 ai-review-pack.zip 一併附上）";
+        showToast(tip);
+      } else {
+        showAiPromptModal(data);
+      }
+    } catch (err) {
+      showToast(`產生提示詞失敗：${err.message}`, true);
+    }
+  }
+
+  function showAiPromptModal(data) {
+    const wrap = el("div");
+    wrap.appendChild(
+      el(
+        "p",
+        "muted",
+        data.has_zip
+          ? "將以下提示詞與第 2 步下載的 ai-review-pack.zip 一起貼給 ChatGPT / Claude / Gemini，再把回傳的 JSON 貼回第 3 步套用。"
+          : "提示：尚未產生 ai-review-pack.zip，建議先於第 2 步點「產生雙邊裁圖與檢核包」下載後一併傳給 AI。"
+      )
+    );
+    const ta = el("textarea", "prompt-preview");
+    ta.readOnly = true;
+    ta.value = data.prompt_text;
+    wrap.appendChild(ta);
+    const actions = el("div", "action-bar");
+    const btnCopy = el("button", "btn primary", "複製全部提示詞");
+    btnCopy.type = "button";
+    btnCopy.addEventListener("click", async () => {
+      const ok = await copyTextToClipboard(data.prompt_text);
+      showToast(ok ? "已複製到剪貼簿！" : "請手動全選複製上方文字。", !ok);
+    });
+    actions.appendChild(btnCopy);
+    wrap.appendChild(actions);
+    openModal("訂閱 AI 審譜提示詞（已自動綁定現行 SHA-256）", wrap);
+  }
+
+  async function handlePreviewAiPrompt() {
+    if (!state.activeJobId) return;
+    try {
+      const data = await fetchAiAssistant();
+      if (data) showAiPromptModal(data);
+    } catch (err) {
+      showToast(`讀取提示詞失敗：${err.message}`, true);
+    }
+  }
+
+  async function handleLoadPatchTemplate() {
+    if (!state.activeJobId) return;
+    try {
+      const data = await fetchAiAssistant();
+      if (!data) return;
+      const textarea = document.getElementById("patchTextarea");
+      textarea.value = JSON.stringify(data.patch_template, null, 2);
+      textarea.focus();
+      showToast("已帶入綁定現行 SHA-256 的空白補丁範本。");
+    } catch (err) {
+      showToast(`帶入範本失敗：${err.message}`, true);
+    }
+  }
+
+  async function handleStartWatch(launchMuseScore) {
+    if (!state.activeJobId || state.busy) return;
+    try {
+      const res = await apiPostJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/watch/start`, {
+        launch_musescore: launchMuseScore,
+        auto_render: document.getElementById("watchAutoRender").checked,
+        format: document.getElementById("renderFormat").value,
+        tempo: Number(document.getElementById("renderTempo").value),
+        strict: false,
+        min_confidence: Number(document.getElementById("minConfidence").value),
+      });
+      renderJobDetail(res.job);
+      showToast(
+        launchMuseScore
+          ? "已開啟 MuseScore 並開始監聽存檔！修改後按 Ctrl+S 即自動更新。"
+          : "已開始監聽 inbox/（支援 confirmed.musicxml 與 approved-patch.json）。"
+      );
+    } catch (err) {
+      showToast(`啟動監聽失敗：${err.message}`, true);
+    }
+  }
+
+  async function handleStopWatch() {
+    if (!state.activeJobId) return;
+    try {
+      const res = await apiPostJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/watch/stop`, {});
+      renderJobDetail(res.job);
+      showToast("已停止自動存檔監聽。");
+    } catch (err) {
+      showToast(`停止監聽失敗：${err.message}`, true);
     }
   }
 
@@ -516,16 +812,27 @@
   async function handleRender() {
     if (!state.activeJobId || state.busy) return;
     try {
+      const refAudioEl = document.getElementById("refAudioInput");
+      let refAudioUploadId = null;
+      if (refAudioEl && refAudioEl.files.length) {
+        setBanner(true, "正在上傳本機參考音訊至工作站...");
+        refAudioUploadId = (await apiUploadFile(refAudioEl.files[0])).upload_id;
+      }
       const task = await apiPostJson(`/api/jobs/${encodeURIComponent(state.activeJobId)}/render`, {
         format: document.getElementById("renderFormat").value,
         tempo: Number(document.getElementById("renderTempo").value),
         strict: document.getElementById("renderStrict").checked,
+        reference_audio_upload_id: refAudioUploadId,
       });
       const detail = await pollTask(task.task_id);
       await loadJobs();
       renderJobDetail(detail);
       if (detail.verification && detail.verification.exit_code === 0) {
-        showToast("音檔渲染與驗證完成，可立即試聽！");
+        showToast(
+          refAudioUploadId
+            ? "音檔渲染與 A2 參考音訊比對完成！"
+            : "音檔渲染與驗證完成，可立即試聽！"
+        );
       } else {
         showToast("渲染未通過嚴格把關，請查看下方說明。", true);
       }
@@ -590,7 +897,13 @@
   setupDropzone();
   document.getElementById("btnNewJob").addEventListener("click", showIngestView);
   document.getElementById("btnStartIngest").addEventListener("click", handleStartIngest);
-  document.getElementById("btnPack").addEventListener("click", handlePack);
+  document.getElementById("btnPack").addEventListener("click", () => handlePack(null));
+  document.getElementById("btnCopyAiPrompt").addEventListener("click", handleCopyAiPrompt);
+  document.getElementById("btnPreviewAiPrompt").addEventListener("click", handlePreviewAiPrompt);
+  document.getElementById("btnLoadPatchTemplate").addEventListener("click", handleLoadPatchTemplate);
+  document.getElementById("btnOpenMuseScoreWatch").addEventListener("click", () => handleStartWatch(true));
+  document.getElementById("btnWatchOnly").addEventListener("click", () => handleStartWatch(false));
+  document.getElementById("btnStopWatch").addEventListener("click", handleStopWatch);
   document.getElementById("btnApplyPatch").addEventListener("click", handleApplyPatch);
   document.getElementById("btnSemantics").addEventListener("click", handleSemantics);
   document.getElementById("btnRender").addEventListener("click", handleRender);
@@ -602,6 +915,15 @@
   });
   document.getElementById("minConfidence").addEventListener("input", (e) => {
     document.getElementById("confValue").textContent = Number(e.target.value).toFixed(2);
+  });
+  const refAudioEl = document.getElementById("refAudioInput");
+  const clearRefBtn = document.getElementById("btnClearRefAudio");
+  refAudioEl.addEventListener("change", () => {
+    clearRefBtn.classList.toggle("hidden", !refAudioEl.files.length);
+  });
+  clearRefBtn.addEventListener("click", () => {
+    refAudioEl.value = "";
+    clearRefBtn.classList.add("hidden");
   });
 
   // Initial load
