@@ -1,14 +1,14 @@
 """SMF MIDI parser, independent Playback Oracle v1/v2, and audio-seconds-to-measure mapper."""
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from fractions import Fraction
 from pathlib import Path
 import struct
 from xml.etree import ElementTree as ET
 
-from score2audio.xml_score import iter_measure_states, read_score_file
+from score2audio.xml_score import extract_measure_events, iter_measure_states, read_score_file, split_ns
 
 MAX_MIDI_BYTES = 16_000_000
 
@@ -339,3 +339,194 @@ def map_seconds_to_measures(
             if ms_hi >= lo and ms_lo <= hi:
                 hits.add(ord_num)
     return sorted(hits)
+
+
+def diagnose_midi_anomalies(
+    root: ET.Element,
+    ns: str,
+    midi_data: dict,
+    *,
+    has_repeats_or_endings: bool = False,
+) -> dict:
+    """Locate per-measure excess NoteOns, rapid trill-like alternations, transient tempo drops, and velocity jumps."""
+    if has_repeats_or_endings:
+        return {
+            "skipped_reason": "score_contains_repeats_or_endings",
+            "excess_note_on_measures": [],
+            "rapid_alternation_measures": [],
+            "transient_tempo_drops": [],
+            "velocity_jump_measures": [],
+        }
+
+    states = iter_measure_states(root, ns)
+    if not states:
+        return {
+            "excess_note_on_measures": [],
+            "rapid_alternation_measures": [],
+            "transient_tempo_drops": [],
+            "velocity_jump_measures": [],
+        }
+
+    q = midi_data["ticksPerQuarter"]
+    starts: list[Fraction] = []
+    ends: list[Fraction] = []
+    expected_per_bar: list[int] = []
+    ornaments_per_bar: list[list[str]] = []
+    has_fermata_per_bar: list[bool] = []
+    has_dynamics_per_bar: list[bool] = []
+
+    cur_q = Fraction(0)
+    for st in states:
+        events, _ = extract_measure_events(st.element, ns, st.divisions, ordinal=st.ordinal)
+        actual_span = max((ev.onset + ev.duration for ev in events if not ev.grace), default=Fraction(0))
+        if actual_span <= 0:
+            bar_len = st.expected_quarters
+        elif st.implicit or st.number == "0" or actual_span < st.expected_quarters:
+            bar_len = actual_span
+        else:
+            bar_len = st.expected_quarters
+        starts.append(cur_q)
+        cur_q += bar_len
+        ends.append(cur_q)
+
+        exp_cnt = 0
+        bar_orns: list[str] = []
+        bar_ferm = st.element.find(f".//{ns}fermata") is not None
+        bar_dyn = st.element.find(f".//{ns}dynamics") is not None
+        for n_el in st.element.findall(ns + "note"):
+            for nots in n_el.findall(ns + "notations"):
+                for orn in nots.findall(ns + "ornaments"):
+                    for ch in orn:
+                        bar_orns.append(split_ns(ch.tag)[1])
+            if n_el.find(ns + "pitch") is None or n_el.find(ns + "grace") is not None:
+                continue
+            if n_el.attrib.get("print-object") == "no":
+                continue
+            if any(t.attrib.get("type") == "stop" for t in n_el.findall(ns + "tie")):
+                continue
+            exp_cnt += 1
+        expected_per_bar.append(exp_cnt)
+        ornaments_per_bar.append(sorted(set(bar_orns)))
+        has_fermata_per_bar.append(bar_ferm)
+        has_dynamics_per_bar.append(bar_dyn)
+
+    def _bar_index(q_pos: Fraction) -> int | None:
+        idx = bisect_right(starts, q_pos) - 1
+        if 0 <= idx < len(starts) and q_pos < ends[idx]:
+            return idx
+        return None
+
+    tempos = sorted(midi_data.get("tempos") or [(0, 120.0)], key=lambda x: x[0])
+    if tempos[0][0] > 0:
+        tempos.insert(0, (0, tempos[0][1]))
+    tempo_ticks = [t for t, _ in tempos]
+
+    def _bpm_at_tick(tick: int) -> float:
+        pos = bisect_right(tempo_ticks, tick) - 1
+        return tempos[max(0, pos)][1]
+
+    # Map MIDI NoteOns per bar & per channel
+    actual_per_bar = [0] * len(states)
+    velocities_per_bar: list[list[int]] = [[] for _ in states]
+    notes_by_bar_ch: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for tick, pitch, vel, ch in midi_data.get("notes", []):
+        b_idx = _bar_index(Fraction(tick, q))
+        if b_idx is None:
+            continue
+        actual_per_bar[b_idx] += 1
+        velocities_per_bar[b_idx].append(vel)
+        notes_by_bar_ch.setdefault((b_idx, ch), []).append((tick, pitch))
+
+    # 1. Excess NoteOns per measure (flags ornament over-triggering like fake trills/mordents)
+    excess_note_on_measures: list[dict] = []
+    for idx, st in enumerate(states):
+        delta = actual_per_bar[idx] - expected_per_bar[idx]
+        if delta > 0:
+            excess_note_on_measures.append(
+                {
+                    "measure": st.ordinal,
+                    "label": st.number,
+                    "expected_note_ons": expected_per_bar[idx],
+                    "actual_note_ons": actual_per_bar[idx],
+                    "excess": delta,
+                    "ornaments_in_measure": ornaments_per_bar[idx],
+                }
+            )
+
+    # 2. Rapid pitch alternations (<= 95 ms step, 1-3 semitone interval, >= 3 consecutive hits)
+    rapid_bars: dict[int, dict] = {}
+    for (b_idx, ch), evs in notes_by_bar_ch.items():
+        evs.sort()
+        run_len = 1
+        min_ms = 9999.0
+        for i in range(1, len(evs)):
+            dt_ticks = evs[i][0] - evs[i - 1][0]
+            dp = abs(evs[i][1] - evs[i - 1][1])
+            bpm = _bpm_at_tick(evs[i - 1][0])
+            dt_ms = (dt_ticks / q) * (60_000.0 / bpm) if bpm > 0 else 9999.0
+            if 10.0 <= dt_ms <= 95.0 and 1 <= dp <= 3:
+                run_len += 1
+                min_ms = min(min_ms, dt_ms)
+                if run_len >= 3:
+                    st = states[b_idx]
+                    prev = rapid_bars.get(b_idx)
+                    if prev is None or run_len > prev["max_run"]:
+                        rapid_bars[b_idx] = {
+                            "measure": st.ordinal,
+                            "label": st.number,
+                            "channel": ch,
+                            "max_run": run_len,
+                            "min_step_ms": round(min_ms, 1),
+                            "ornaments_in_measure": ornaments_per_bar[b_idx],
+                        }
+            else:
+                run_len = 1
+                min_ms = 9999.0
+
+    # 3. Transient tempo drops (e.g. 125 BPM -> 62.5 BPM from spurious fermatas)
+    transient_tempo_drops: list[dict] = []
+    for i in range(1, len(tempos)):
+        t_tick, bpm = tempos[i]
+        prev_bpm = tempos[i - 1][1]
+        if prev_bpm > 0 and bpm <= prev_bpm * 0.65:
+            b_idx = _bar_index(Fraction(t_tick, q))
+            st = states[b_idx] if b_idx is not None else None
+            transient_tempo_drops.append(
+                {
+                    "measure": st.ordinal if st else None,
+                    "label": st.number if st else "-",
+                    "quarter": str(Fraction(t_tick, q)),
+                    "from_bpm": round(prev_bpm, 2),
+                    "to_bpm": round(bpm, 2),
+                    "has_fermata": has_fermata_per_bar[b_idx] if b_idx is not None else False,
+                }
+            )
+
+    # 4. Abrupt inter-measure velocity jumps (>= 30 MIDI velocity units)
+    velocity_jump_measures: list[dict] = []
+    prev_med: float | None = None
+    for idx, vels in enumerate(velocities_per_bar):
+        if not vels:
+            continue
+        s_v = sorted(vels)
+        med = float(s_v[len(s_v) // 2])
+        if prev_med is not None and abs(med - prev_med) >= 30.0:
+            st = states[idx]
+            velocity_jump_measures.append(
+                {
+                    "measure": st.ordinal,
+                    "label": st.number,
+                    "from_median_velocity": prev_med,
+                    "to_median_velocity": med,
+                    "has_dynamics_in_measure": has_dynamics_per_bar[idx],
+                }
+            )
+        prev_med = med
+
+    return {
+        "excess_note_on_measures": excess_note_on_measures,
+        "total_excess_note_ons": sum(item["excess"] for item in excess_note_on_measures),
+        "rapid_alternation_measures": [rapid_bars[k] for k in sorted(rapid_bars)],
+        "transient_tempo_drops": transient_tempo_drops,
+        "velocity_jump_measures": velocity_jump_measures,
+    }

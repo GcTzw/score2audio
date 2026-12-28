@@ -1,13 +1,16 @@
 """Build minimal-disclosure issue bundles (measure crops + XML snippets) for AI review."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import io
 import json
 from pathlib import Path
 import re
+import shutil
 import tempfile
-from typing import Literal
+import time
+from typing import Iterator, Literal
 from xml.etree import ElementTree as ET
 import zipfile
 
@@ -39,6 +42,25 @@ SOURCE_ZOOM = 2.7
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_OMR_ZIP_ENTRIES = 512
 MAX_OMR_PNG_BYTES = 32 * 1024 * 1024
+
+
+@contextmanager
+def _temp_dir_safe(prefix: str = "s2a-crops-") -> Iterator[Path]:
+    """Temporary directory with Windows file-lock retry cleanup that never masks the original error."""
+    td = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        yield td
+    finally:
+        for delay in (0.0, 0.1, 0.25, 0.5):
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                shutil.rmtree(td)
+                break
+            except OSError:
+                continue
+        else:
+            shutil.rmtree(td, ignore_errors=True)
 
 
 def _open_image_safe(path: Path | io.BytesIO) -> Image.Image:
@@ -74,7 +96,7 @@ _CODE_TO_ALLOWED_OPS: dict[str, list[AllowedPatchOp]] = {
         "replace_measure_voice",
     ],
     "TEMPO_MARK_REVIEW": ["set_tempo"],
-    "TUPLET_SCOPE_REVIEW": ["set_tuplet_group", "set_note_duration"],
+    "TUPLET_SCOPE_REVIEW": ["set_tuplet_group", "set_note_duration", "replace_measure_voice"],
     "OCTAVE_NO_STOP": ["set_octave_shift"],
     "OCTAVE_NO_START": ["set_octave_shift"],
     "MERGED_MEASURE_CANDIDATE": ["set_note_duration", "set_time_signature"],
@@ -94,14 +116,20 @@ _CODE_TO_ALLOWED_OPS: dict[str, list[AllowedPatchOp]] = {
         "remove_note_or_rest",
         "set_tuplet_group",
     ],
+    "MEASURE_TIMELINE_CORRUPTION": [
+        "replace_measure_voice",
+        "set_note_duration",
+        "set_tuplet_group",
+    ],
     "REPEAT_ENDING_STRUCTURE": ["set_repeat_or_ending"],
-    "UNPRINTED_DYNAMIC_OVERRIDE": ["set_dynamic"],
+    "UNPRINTED_DYNAMIC_OVERRIDE": ["set_dynamic", "remove_spurious_marks"],
     "AUDIO_SUSPECT_MEASURE": [
         "set_note_pitch",
         "set_note_duration",
         "add_note_or_rest",
         "remove_note_or_rest",
         "replace_measure_voice",
+        "remove_spurious_marks",
         "set_clef",
         "set_octave_shift",
         "set_tempo",
@@ -114,6 +142,7 @@ _CODE_TO_ALLOWED_OPS: dict[str, list[AllowedPatchOp]] = {
         "add_note_or_rest",
         "remove_note_or_rest",
         "replace_measure_voice",
+        "remove_spurious_marks",
         "set_clef",
         "set_octave_shift",
         "set_tempo",
@@ -251,7 +280,7 @@ def _render_source_crop(pdf_path: Path, box: CropBox, dest: Path) -> Path | None
         try:
             w, h = page.get_size()
             box_h = max(1.0, box.y1 - box.y0)
-            left = max(0.0, box.x0 - 39.0)
+            left = max(0.0, box.x0 - 52.0)
             right = min(float(w), box.x1 + 31.0)
             top = max(0.0, box.y0 - max(54.0, box_h * 0.28))
             bottom = min(float(h), box.y1 + max(64.0, box_h * 0.36))
@@ -288,8 +317,7 @@ def _render_musescore_crops(
         return {}
 
     rendered: dict[int, Path] = {}
-    with tempfile.TemporaryDirectory(prefix="s2a-crops-") as td:
-        tmp = Path(td)
+    with _temp_dir_safe(prefix="s2a-crops-") as tmp:
         for suffix in (".mpos", ".svg", ".png"):
             try:
                 ms.export(
@@ -549,13 +577,14 @@ def _render_omr_source_crops(
                 for ord_num, box in entries:
                     box_w = max(1.0, box.x1 - box.x0)
                     box_h = max(1.0, box.y1 - box.y0)
-                    pad_x = max(24.0, box_w * 0.14)
+                    pad_left = max(48.0, box_w * 0.24)
+                    pad_right = max(24.0, box_w * 0.14)
                     pad_top = max(56.0, box_h * 0.28)
                     pad_bottom = max(72.0, box_h * 0.36)
                     dest = crops_dir / f"m{ord_num:04d}-source.png"
                     _save_framed_crop(
                         im,
-                        (box.x0 - pad_x, box.y0 - pad_top, box.x1 + pad_x, box.y1 + pad_bottom),
+                        (box.x0 - pad_left, box.y0 - pad_top, box.x1 + pad_right, box.y1 + pad_bottom),
                         (box.x0, box.y0 - pad_top * 0.45, box.x1, box.y1 + pad_bottom * 0.55),
                         dest,
                     )
@@ -563,6 +592,26 @@ def _render_omr_source_crops(
     except Exception:
         return {}
     return rendered
+
+
+def _compute_clef_context_by_measure(states, ns: str) -> list[tuple[dict[str, str], dict[str, int]]]:
+    """Track active clefs (e.g. {'1': 'G2', '2': 'F4'}) and the last measure ordinal each staff changed clef."""
+    active: dict[str, str] = {"1": "G2", "2": "F4"}
+    last_change: dict[str, int] = {"1": 1, "2": 1}
+    out: list[tuple[dict[str, str], dict[str, int]]] = []
+    for st in states:
+        for attr in st.element.findall(ns + "attributes"):
+            for clef_el in attr.findall(ns + "clef"):
+                staff = (clef_el.attrib.get("number") or "1").strip()
+                sign = (clef_el.findtext(ns + "sign") or "").strip().upper()
+                line = (clef_el.findtext(ns + "line") or "").strip()
+                if sign and line:
+                    new_clef = f"{sign}{line}"
+                    if active.get(staff) != new_clef or st.ordinal == 1:
+                        active[staff] = new_clef
+                        last_change[staff] = st.ordinal
+        out.append((dict(active), dict(last_change)))
+    return out
 
 
 def build_issue_bundle(
@@ -588,6 +637,7 @@ def build_issue_bundle(
 
     root, ns, measure_count = read_score_file(score_path)
     states = iter_measure_states(root, ns)
+    clef_contexts = _compute_clef_context_by_measure(states, ns)
     alt_parsed = read_score_file(alt_score_path) if (alt_score_path and alt_score_path.is_file()) else None
 
     all_issues: list[Issue] = list(audit_report.quality_issues) + list(audit_report.rhythm_advisories)
@@ -656,6 +706,7 @@ def build_issue_bundle(
 
         if m_ord and 1 <= m_ord <= measure_count:
             st = states[m_ord - 1]
+            active_clefs, last_clef_change = clef_contexts[m_ord - 1]
             measure_xml = ET.tostring(st.element, encoding="unicode")
             ctx = {
                 "page": st.page,
@@ -663,6 +714,8 @@ def build_issue_bundle(
                 "time_signature": f"{st.beats}/{st.beat_type}",
                 "key_fifths": st.fifths,
                 "expected_quarters": str(st.expected_quarters),
+                "active_clefs": active_clefs,
+                "last_clef_change_measure": last_clef_change,
                 "prev_measure_label": states[m_ord - 2].number if m_ord > 1 else None,
                 "next_measure_label": states[m_ord].number if m_ord < measure_count else None,
             }

@@ -70,25 +70,27 @@ score2audio semantics "<job_dir>" --json
 ```
 Inspect the structured semantics summary:
 - Check `repeats_and_endings`: verify forward/backward repeats and 1st/2nd endings are properly paired. To remove a spurious OMR ending/repeat while keeping final barlines intact, emit `set_repeat_or_ending` with a `before` lock (e.g. `before: {"location": "left", "ending_number": "1", "ending_type": "start"}`) and `after: {"location": "left", "remove_ending": true}` (or `"remove_repeat": true`).
-- Check `tempo_marks`: verify explicit printed tempos are present and placed at the intended measures.
+- Check `tempo_marks`: verify explicit printed tempos are present and placed at the intended measures (cross-check `tempoCandidates` from `reference.vector.json` when available).
+- Check `ornaments`, `fermatas`, and `dynamics` density: Audiveris often hallucinates trills, inverted mordents, fermatas, or excess `p`/`f` dynamics from lyrics or non-music glyphs. Cross-check against source crops and (for vector PDFs) `smuflMarks` / glyph font positions in `reference.vector.json`. Remove verified false markings safely via `remove_spurious_marks` with exact `before` locks (`dynamics`, `ornaments`, `holds`) and `after` (`keep_dynamics`, optional `keep_ornaments` / `keep_holds`).
 - Check `dynamic_like_lyrics`: confirm lyrics such as `"ff"` or `"mp"` were not misclassified as dynamics.
 - Check `unprinted_dynamic_overrides`: flag any hidden `sound@dynamics` overrides not backed by printed score markings.
 - Check `pedals` and `octave_shifts`: verify start/stop pairing.
 - If concrete semantic fixes are evidenced by the source score, emit a second `score2audio-patch-v1` (with `author.pass_name = "semantic_review"`) and apply via `score2audio apply`. Do NOT invent expressive markings absent from the original score.
 
-### Step 6 — Render, MIDI Preflight & Layered Verification (Deterministic Tool + Optional Audio Re-Check)
+### Step 6 — Render, MIDI Preflight & Layered Verification (Deterministic Tool + Diagnostics)
 ```bash
 score2audio render "<job_dir>" --format mp3 --strict --json
 ```
 - `--strict` blocks on `blocker`-severity issues by default (`--fail-on blocker`); pass `--fail-on warning` to also gate on warnings, or `--no-strict` to produce a diagnostic preview while preserving all audit findings.
 - Pass `--oracle "<oracle.json>"` only for an independently authored complete reference produced via **Step 7** below.
 - Pass `--reference-audio "<local_recording>"` only when the user supplies a licensed local audio file.
-- If `rhythm_preflight == "blocked"`, inspect the MuseScore preflight log and affected tuplet measures (`TUPLET_SCOPE_REVIEW`), pack crops, and either propose a targeted tuplet patch or hand off to the user.
+- If `rhythm_preflight == "blocked"`, inspect the error hint (which extracts the failing measure from MuseScore stderr/app logs) and affected tuplet/timeline measures (`TUPLET_SCOPE_REVIEW` / `MEASURE_TIMELINE_CORRUPTION`), pack crops, and either rebuild the voice via `replace_measure_voice` or hand off to the user.
 - If `status == "playback_mismatch"` with `midi.playback_coverage`, `midi.playback_overlength`, or `midi.note_coverage`, inspect `midi_check.coverage` and `midi_check.failures`: fix spurious endings/repeats, multi-voice overflows, or silent voices and re-render.
+- **Inspect `midi_check.diagnostics` even when coverage passes:** check `excess_note_on_measures` and `rapid_alternation_measures` (rapid 60ms flutter from fake trills/mordents), `transient_tempo_drops` (sudden half-speed dips from fake fermatas), and `velocity_jump_measures` (sudden >= 30 MIDI velocity swings from fake dynamics). Cross-check flagged measures against source crops and clean spurious marks via `remove_spurious_marks`.
 - If `suspect_measures_from_audio` is non-empty (from A2 acoustic comparison), run `score2audio pack "<job_dir>" --extra-measure <m1> ... --extra-source audio_a2 --json` once to visually inspect those exact measures for register (`8va`) or missing-note errors, without ever copying notes blindly from the recording. For manual spot checks without A2 reference audio, omit `--extra-source` (defaults to `manual` -> `MANUAL_REVIEW_MEASURE`).
 
-### Step 7 — Optional Independent Note-by-Note Oracle Verification (Isolated Subagent Protocol)
-Use this step when the user asks for note-for-note verification (`verified_oracle` / `partial_match`) beyond structural and MIDI coverage checks. See [`docs/oracle-builder.md`](../../docs/oracle-builder.md) for full schema rules.
+### Step 7 — Independent Note-by-Note Oracle Verification (Default for Full Conversions; Isolated Subagent Protocol)
+Run this step by default for full-fidelity PDF conversions; skip it ONLY when the user explicitly requests a quick listening preview (`preview_ready` / `structure_verified`). See [`docs/oracle-builder.md`](../../docs/oracle-builder.md) for full schema rules.
 
 1. **Prepare a source-only pack (Main Agent):**
    ```bash
@@ -123,4 +125,4 @@ Use this step when the user asks for note-for-note verification (`verified_oracl
 Always state clearly:
 1. Final verification `status` (`verified_oracle` / `preview_ready` / `needs_review` / `blocked`), `evidence_level` (`preview_ready` / `structure_verified` / `cross_checked` / `verified_oracle` / `human_verified`), and output paths.
 2. Summary of every applied AI patch operation (measure, change, evidence), any `score2audio ack` acknowledgements, and any deferred/human questions.
-3. Remaining limitations (e.g., whether an independent oracle was partial vs full-score, `independent_ai` vs `human_confirmed`, or whether reference audio was used).
+3. Oracle verification scope (skipped quick preview vs partial measures vs full score), differences found, pending measures, and remaining limitations (e.g., `independent_ai` vs `human_confirmed`, or whether reference audio was used).

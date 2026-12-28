@@ -1,9 +1,12 @@
 """MuseScore 4 CLI adapter with headless support, MIDI validation, and audio checks."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import platform
+import re
 import struct
+import time
 import wave
 
 from score2audio.adapters.base import run_external_tool
@@ -13,6 +16,105 @@ from score2audio.errors import ExitCode, Score2AudioError
 
 MAX_MIDI_BYTES = 16_000_000
 MAX_WAV_FALLBACK_READ_BYTES = 524_288
+MAX_LOG_SCAN_BYTES = 262_144
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_MS_ERR_LINE_RE = re.compile(
+    r"(?:failed load notation|Element outside measure|\[\d{4}\]|failed convert)",
+    re.IGNORECASE,
+)
+_MS_MEASURE_RE = re.compile(r"\bmeasure\s+(\d+)(?:\s*,\s*staff\s+(\d+))?", re.IGNORECASE)
+
+
+def parse_musescore_error_text(text: str) -> str | None:
+    """Extract a concise failing-measure diagnostic summary from MuseScore log output."""
+    if not text:
+        return None
+    matched_lines = [
+        _HTML_TAG_RE.sub("", line).strip()
+        for line in text.splitlines()
+        if _MS_ERR_LINE_RE.search(line)
+    ]
+    if not matched_lines:
+        return None
+    # Prefer the line containing a measure number / 2009 detail over generic [1320]
+    best = next((ln for ln in reversed(matched_lines) if _MS_MEASURE_RE.search(ln)), matched_lines[-1])
+    m_loc = _MS_MEASURE_RE.search(best)
+    if len(best) > 240:
+        best = best[-240:]
+    if m_loc:
+        m_num = m_loc.group(1)
+        s_num = m_loc.group(2)
+        loc_hint = f"第 {m_num} 小節" + (f"譜表 {s_num}" if s_num else "")
+        return f"MuseScore 指向{loc_hint}：{best}"
+    return f"MuseScore 日誌摘錄：{best}"
+
+
+def _default_musescore_app_log_dir() -> Path | None:
+    sys_name = platform.system().lower()
+    if sys_name == "windows":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            return Path(local_app) / "MuseScore" / "MuseScore4" / "logs"
+    elif sys_name == "darwin":
+        return Path.home() / "Library" / "Logs" / "MuseScore"
+    else:
+        return Path.home() / ".local" / "share" / "MuseScore" / "MuseScore4" / "logs"
+    return None
+
+
+def _read_tail_bounded(path: Path, max_bytes: int = MAX_LOG_SCAN_BYTES) -> str:
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return ""
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+            return f.read(max_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def extract_musescore_failure_hint(
+    log_dir: Path,
+    label: str,
+    input_score: Path,
+    *,
+    started_at: float | None = None,
+    app_log_dir: Path | None = None,
+) -> str | None:
+    """Inspect process stderr/stdout logs first, then recent MuseScore application logs on Windows/desktop."""
+    for suffix in (".stderr.log", ".stdout.log"):
+        hint = parse_musescore_error_text(_read_tail_bounded(log_dir / f"{label}{suffix}"))
+        if hint:
+            return hint
+
+    logs_root = app_log_dir if app_log_dir is not None else _default_musescore_app_log_dir()
+    if logs_root is None or not logs_root.is_dir():
+        return None
+    try:
+        candidates = sorted(
+            (p for p in logs_root.glob("MuseScore*.log") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:3]
+    except OSError:
+        return None
+    cutoff = (started_at - 5.0) if started_at is not None else (time.time() - 60.0)
+    score_name = input_score.name.lower()
+    for log_file in candidates:
+        try:
+            if log_file.stat().st_mtime < cutoff:
+                continue
+        except OSError:
+            continue
+        tail = _read_tail_bounded(log_file)
+        if score_name in tail.lower() or _MS_MEASURE_RE.search(tail):
+            hint = parse_musescore_error_text(tail)
+            if hint:
+                return hint
+    return None
 
 
 def validate_midi_file(path: Path) -> None:
@@ -100,13 +202,20 @@ class MuseScoreAdapter:
         if dpi is not None:
             cmd += ["-r", str(dpi)]
         cmd += ["-o", str(output_path), str(input_score.resolve())]
-        run_external_tool(
-            cmd,
-            cwd=output_path.parent,
-            log_dir=log_dir,
-            label=label,
-            timeout=timeout,
-            error_code=error_code,
-            extra_env=self._headless_env(),
-        )
+        started = time.time()
+        try:
+            run_external_tool(
+                cmd,
+                cwd=output_path.parent,
+                log_dir=log_dir,
+                label=label,
+                timeout=timeout,
+                error_code=error_code,
+                extra_env=self._headless_env(),
+            )
+        except Score2AudioError as exc:
+            hint = extract_musescore_failure_hint(log_dir, label, input_score, started_at=started)
+            if hint:
+                raise Score2AudioError(exc.code, f"{exc.message}（{hint}）") from exc
+            raise
         return output_path

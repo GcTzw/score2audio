@@ -114,6 +114,7 @@ AllowedPatchOp = Literal[
     "set_pedal",
     "set_articulation",
     "set_repeat_or_ending",
+    "remove_spurious_marks",
 ]
 
 
@@ -300,6 +301,8 @@ class SemanticsSummary(BaseModel):
     dynamics: list[dict[str, Any]] = Field(default_factory=list)
     pedals: list[dict[str, Any]] = Field(default_factory=list)
     octave_shifts: list[dict[str, Any]] = Field(default_factory=list)
+    ornaments: list[dict[str, Any]] = Field(default_factory=list)
+    fermatas: list[dict[str, Any]] = Field(default_factory=list)
     dynamic_like_lyrics: list[dict[str, Any]] = Field(default_factory=list)
     unprinted_dynamic_overrides: list[dict[str, Any]] = Field(default_factory=list)
     key_and_time_changes: list[dict[str, Any]] = Field(default_factory=list)
