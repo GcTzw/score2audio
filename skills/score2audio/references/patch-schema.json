@@ -183,7 +183,8 @@
             "set_dynamic",
             "set_pedal",
             "set_articulation",
-            "set_repeat_or_ending"
+            "set_repeat_or_ending",
+            "remove_spurious_marks"
           ],
           "title": "Op",
           "type": "string"

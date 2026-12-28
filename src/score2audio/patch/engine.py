@@ -1058,6 +1058,136 @@ def _apply_single_op(
             bar.append(barline)
         return touched_rhythm
 
+    if op.op == "remove_spurious_marks":
+        from collections import Counter
+
+        before = op.before or {}
+        after = op.after or {}
+        if not any(k in before for k in ("dynamics", "ornaments", "holds", "fermatas")):
+            raise ValueError(
+                "remove_spurious_marks 須在 before 至少鎖定 dynamics、ornaments 或 holds（fermatas）之一。"
+            )
+
+        # Collect current marks in this measure
+        actual_dynamics: list[str] = []
+        for d_el in bar.findall(ns + "direction"):
+            for dt in d_el.findall(ns + "direction-type"):
+                for dyn in dt.findall(ns + "dynamics"):
+                    for mark_el in dyn:
+                        actual_dynamics.append(split_ns(mark_el.tag)[1])
+
+        actual_ornaments: list[str] = []
+        actual_holds = 0
+        for note_el in bar.findall(ns + "note"):
+            for nots in note_el.findall(ns + "notations"):
+                for orn in nots.findall(ns + "ornaments"):
+                    for orn_child in orn:
+                        actual_ornaments.append(split_ns(orn_child.tag)[1])
+                actual_holds += len(nots.findall(ns + "fermata"))
+        for bl in bar.findall(ns + "barline"):
+            actual_holds += len(bl.findall(ns + "fermata"))
+
+        # Verify optimistic before locks
+        if "dynamics" in before:
+            exp_dyn = [str(x).strip() for x in before["dynamics"]] if isinstance(before["dynamics"], list) else None
+            if exp_dyn is None or Counter(actual_dynamics) != Counter(exp_dyn):
+                raise ValueError(
+                    f"第 {m_ord} 小節 before.dynamics 不符：實際為 {sorted(actual_dynamics)}，補丁預期 {sorted(exp_dyn or [])}。"
+                )
+        if "ornaments" in before:
+            exp_orn = [str(x).strip() for x in before["ornaments"]] if isinstance(before["ornaments"], list) else None
+            if exp_orn is None or Counter(actual_ornaments) != Counter(exp_orn):
+                raise ValueError(
+                    f"第 {m_ord} 小節 before.ornaments 不符：實際為 {sorted(actual_ornaments)}，補丁預期 {sorted(exp_orn or [])}。"
+                )
+        if "holds" in before or "fermatas" in before:
+            raw_h = before.get("holds", before.get("fermatas"))
+            if isinstance(raw_h, bool) or not isinstance(raw_h, int) or raw_h != actual_holds:
+                raise ValueError(
+                    f"第 {m_ord} 小節 before.holds 不符：實際有 {actual_holds} 個延長記號，補丁預期 {raw_h}。"
+                )
+
+        # 1. Prune dynamics if keep_dynamics specified (or remove_dynamics=True)
+        if "keep_dynamics" in after or after.get("remove_dynamics"):
+            raw_keep = after.get("keep_dynamics", [])
+            if not isinstance(raw_keep, list):
+                raise ValueError("after.keep_dynamics 須為力度字串清單。")
+            keep_dyn_counter = Counter(str(x).strip() for x in raw_keep if str(x).strip())
+            for d_el in list(bar.findall(ns + "direction")):
+                removed_dyn_in_dir = False
+                kept_dyn_in_dir = False
+                for dt in list(d_el.findall(ns + "direction-type")):
+                    for dyn in list(dt.findall(ns + "dynamics")):
+                        for mark_el in list(dyn):
+                            m_name = split_ns(mark_el.tag)[1]
+                            if keep_dyn_counter[m_name] > 0:
+                                keep_dyn_counter[m_name] -= 1
+                                kept_dyn_in_dir = True
+                            else:
+                                dyn.remove(mark_el)
+                                removed_dyn_in_dir = True
+                        if len(dyn) == 0:
+                            dt.remove(dyn)
+                    if len(dt) == 0:
+                        d_el.remove(dt)
+                if removed_dyn_in_dir and not kept_dyn_in_dir:
+                    for snd in list(d_el.findall(ns + "sound")):
+                        if "dynamics" in snd.attrib:
+                            del snd.attrib["dynamics"]
+                            if not snd.attrib and len(snd) == 0:
+                                d_el.remove(snd)
+                if not d_el.findall(ns + "direction-type") and not d_el.findall(ns + "sound"):
+                    bar.remove(d_el)
+
+        # 2. Prune ornaments (defaults to removing all ornaments locked in before.ornaments unless keep_ornaments given)
+        if "keep_ornaments" in after or after.get("remove_ornaments") or (before.get("ornaments")):
+            raw_keep_orn = after.get("keep_ornaments", [])
+            if not isinstance(raw_keep_orn, list):
+                raise ValueError("after.keep_ornaments 須為裝飾音字串清單。")
+            keep_orn_counter = Counter(str(x).strip() for x in raw_keep_orn if str(x).strip())
+            for note_el in bar.findall(ns + "note"):
+                for nots in list(note_el.findall(ns + "notations")):
+                    for orn in list(nots.findall(ns + "ornaments")):
+                        for orn_child in list(orn):
+                            o_name = split_ns(orn_child.tag)[1]
+                            if keep_orn_counter[o_name] > 0:
+                                keep_orn_counter[o_name] -= 1
+                            else:
+                                orn.remove(orn_child)
+                        if len(orn) == 0:
+                            nots.remove(orn)
+                    if len(nots) == 0:
+                        note_el.remove(nots)
+
+        # 3. Prune fermatas / holds (defaults to removing all holds locked in before.holds unless keep_holds given)
+        has_before_holds = ("holds" in before and int(before["holds"]) > 0) or (
+            "fermatas" in before and int(before["fermatas"]) > 0
+        )
+        if "keep_holds" in after or "keep_fermatas" in after or after.get("remove_holds") or has_before_holds:
+            keep_holds = int(after.get("keep_holds", after.get("keep_fermatas", 0)))
+            if keep_holds < 0:
+                raise ValueError("after.keep_holds 不可小於 0。")
+            kept_so_far = 0
+            for note_el in bar.findall(ns + "note"):
+                for nots in list(note_el.findall(ns + "notations")):
+                    for ferm in list(nots.findall(ns + "fermata")):
+                        if kept_so_far < keep_holds:
+                            kept_so_far += 1
+                        else:
+                            nots.remove(ferm)
+                    if len(nots) == 0:
+                        note_el.remove(nots)
+            for bl in list(bar.findall(ns + "barline")):
+                for ferm in list(bl.findall(ns + "fermata")):
+                    if kept_so_far < keep_holds:
+                        kept_so_far += 1
+                    else:
+                        bl.remove(ferm)
+                if len(bl) == 0:
+                    bar.remove(bl)
+
+        return touched_rhythm
+
     raise ValueError(f"未實作的操作：{op.op}")
 
 

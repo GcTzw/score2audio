@@ -15,6 +15,7 @@ from score2audio.xml_score import (
     _STEP_TO_SEMITONE,
     _safe_int_duration,
     _safe_positive_divisions,
+    extract_measure_events,
     get_measures,
     iter_measure_states,
     split_ns,
@@ -239,6 +240,82 @@ def inspect_measure_duration_overflows(root: ET.Element, ns: str) -> list[Issue]
                         ),
                     )
                 )
+    return issues
+
+
+def _is_power_of_two(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def inspect_measure_timeline_corruption(root: ET.Element, ns: str) -> list[Issue]:
+    """Detect cross-voice non-dyadic forward/backup misalignment and fractured fake-tuplet timelines (MuseScore 2009/1320)."""
+    issues: list[Issue] = []
+    for st in iter_measure_states(root, ns):
+        events, _ = extract_measure_events(st.element, ns, st.divisions, ordinal=st.ordinal)
+        bad_voices: dict[str, list[str]] = {}
+        for ev in events:
+            if ev.grace:
+                continue
+            has_tm = ev.element.find(ns + "time-modification") is not None
+            # A regular (non-tuplet) note placed at a non-dyadic fractional beat (e.g. 11/6, 17/6 via <forward>)
+            # signals broken cross-voice OMR alignment that causes MuseScore [2009] Element outside measure.
+            if not has_tm and not _is_power_of_two(ev.onset.denominator):
+                bad_voices.setdefault(ev.voice, []).append(f"{ev.onset}拍")
+
+        # Also catch trailing/mid-bar <attributes><clef> placed at a non-dyadic cursor position
+        div = max(1, st.divisions)
+        t = Fraction(0)
+        bad_attr_ticks: list[str] = []
+        for ch in st.element:
+            _, loc = split_ns(ch.tag)
+            if loc == "attributes":
+                d_val = _safe_positive_divisions(ch.findtext(ns + "divisions"))
+                if d_val is not None:
+                    div = d_val
+                if ch.find(ns + "clef") is not None and not _is_power_of_two(t.denominator):
+                    bad_attr_ticks.append(f"{t}拍")
+            elif loc == "backup":
+                t -= Fraction(_safe_int_duration(ch.findtext(ns + "duration")), div)
+            elif loc == "forward":
+                t += Fraction(_safe_int_duration(ch.findtext(ns + "duration")), div)
+            elif loc == "note":
+                if ch.find(ns + "chord") is None and ch.find(ns + "grace") is None:
+                    t += Fraction(_safe_int_duration(ch.findtext(ns + "duration")), div)
+
+        # Also catch voices ending at a non-dyadic remainder < expected when they contain unclosed fake time-modification
+        has_any_tuplet_mark = st.element.find(f".//{ns}tuplet") is not None
+        if not has_any_tuplet_mark:
+            ends = voice_timeline_ends_in_measure(st.element, ns, st.divisions)
+            tm_voices = {ev.voice for ev in events if ev.element.find(ns + "time-modification") is not None}
+            for v in sorted(tm_voices):
+                end_q = ends.get(v, Fraction(0))
+                if end_q > 0 and end_q < st.expected_quarters and not _is_power_of_two(end_q.denominator):
+                    bad_voices.setdefault(v, []).append(f"落點{end_q}拍")
+
+        if bad_voices or bad_attr_ticks:
+            parts = []
+            if bad_voices:
+                summary = "、".join(
+                    f"聲線 {v}（{', '.join(pos[:3])}）" for v, pos in sorted(bad_voices.items())
+                )
+                parts.append(f"非二進位分數錯位：{summary}")
+            if bad_attr_ticks:
+                parts.append(f"譜號屬性落於異常拍點（{', '.join(bad_attr_ticks[:2])}）")
+            first_voice = sorted(bad_voices)[0] if bad_voices else None
+            issues.append(
+                Issue(
+                    code="MEASURE_TIMELINE_CORRUPTION",
+                    severity="blocker",
+                    measure=st.number,
+                    measure_ordinal=st.ordinal,
+                    page=st.page,
+                    voice=first_voice,
+                    detail=(
+                        f"第 {st.ordinal} 個小節（印刷 {st.number}）出現跨聲部時間軸錯位或假連音殘缺"
+                        f"（{'；'.join(parts)}）；可能導致 MuseScore 匯出失敗（2009/1320），建議以 replace_measure_voice 重建該小節聲線。"
+                    ),
+                )
+            )
     return issues
 
 

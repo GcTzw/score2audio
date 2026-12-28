@@ -155,6 +155,36 @@ def _measure_structure_snapshot(measure_el, ns: str) -> dict[str, list[dict[str,
             for ped in dt.findall(ns + "pedal"):
                 pedals.append({"staff": staff, "type": (ped.attrib.get("type") or "").strip()})
 
+    ornaments: list[dict[str, Any]] = []
+    fermatas: list[dict[str, Any]] = []
+    for n_el in measure_el.findall(ns + "note"):
+        n_staff = (n_el.findtext(ns + "staff") or "1").strip()
+        n_voice = (n_el.findtext(ns + "voice") or "1").strip()
+        for nots in n_el.findall(ns + "notations"):
+            for orn in nots.findall(ns + "ornaments"):
+                tags = sorted(ch.tag.split("}")[-1] for ch in orn)
+                if tags:
+                    ornaments.append({"staff": n_staff, "voice": n_voice, "marks": tags})
+            for ferm in nots.findall(ns + "fermata"):
+                fermatas.append(
+                    {
+                        "staff": n_staff,
+                        "voice": n_voice,
+                        "type": (ferm.attrib.get("type") or "upright").strip(),
+                        "shape": (ferm.text or "normal").strip() or "normal",
+                    }
+                )
+    for bl in measure_el.findall(ns + "barline"):
+        loc = (bl.attrib.get("location") or "right").strip()
+        for ferm in bl.findall(ns + "fermata"):
+            fermatas.append(
+                {
+                    "location": loc,
+                    "type": (ferm.attrib.get("type") or "upright").strip(),
+                    "shape": (ferm.text or "normal").strip() or "normal",
+                }
+            )
+
     return {
         "barlines": barlines,
         "clefs": clefs,
@@ -164,6 +194,8 @@ def _measure_structure_snapshot(measure_el, ns: str) -> dict[str, list[dict[str,
         "octave_shifts": octave_shifts,
         "dynamics": dynamics,
         "pedals": pedals,
+        "ornaments": ornaments,
+        "fermatas": fermatas,
     }
 
 
@@ -277,7 +309,18 @@ def diff_scores(
         a_struct = _measure_structure_snapshot(a_st.element, a_ns) if a_st is not None else {}
 
         structural_changes: list[dict[str, Any]] = []
-        for kind in ("barlines", "clefs", "keys", "times", "tempos", "octave_shifts", "dynamics", "pedals"):
+        for kind in (
+            "barlines",
+            "clefs",
+            "keys",
+            "times",
+            "tempos",
+            "octave_shifts",
+            "dynamics",
+            "pedals",
+            "ornaments",
+            "fermatas",
+        ):
             b_val = b_struct.get(kind, [])
             a_val = a_struct.get(kind, [])
             if b_val != a_val:

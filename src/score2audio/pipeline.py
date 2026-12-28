@@ -18,6 +18,7 @@ from score2audio.audit.compare import compare_scores
 from score2audio.audit.rules import (
     assign_issue_ids,
     inspect_measure_duration_overflows,
+    inspect_measure_timeline_corruption,
     inspect_quality,
     inspect_register_and_texture,
     inspect_repeats_and_endings,
@@ -43,6 +44,7 @@ from score2audio.patch.engine import apply_patch_bytes
 from score2audio.ui.panel_builder import build_offline_panel
 from score2audio.verify.audio_compare import compare_audio_files, extract_suspect_candidate_ranges
 from score2audio.verify.midi_oracle import (
+    diagnose_midi_anomalies,
     map_seconds_to_measures,
     read_midi,
     source_expression_issues,
@@ -187,6 +189,7 @@ def _collect_raw_audit_issues(
     issues = list(q_res.issues)
     issues.extend(inspect_repeats_and_endings(root, ns))
     issues.extend(inspect_measure_duration_overflows(root, ns))
+    issues.extend(inspect_measure_timeline_corruption(root, ns))
     issues.extend(inspect_register_and_texture(root, ns))
 
     alt_path = Path(compare_score) if compare_score else ws.resolve_internal(manifest.alt_musicxml)
@@ -787,6 +790,12 @@ def render_and_verify_job(
                 "note_on_coverage_ratio": note_ratio,
                 "has_repeats_or_endings": has_rep,
             }
+            midi_check["diagnostics"] = diagnose_midi_anomalies(
+                root,
+                ns,
+                midi_data,
+                has_repeats_or_endings=has_rep,
+            )
             if (
                 sounding_q >= 4
                 and actual_q < sounding_q * Fraction(4, 5)

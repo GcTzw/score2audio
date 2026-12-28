@@ -21,6 +21,8 @@ def summarize_semantics(root: ET.Element, ns: str, *, score_sha256: str) -> Sema
     dynamics: list[dict] = []
     pedals: list[dict] = []
     octave_shifts: list[dict] = []
+    ornaments: list[dict] = []
+    fermatas: list[dict] = []
     dynamic_like_lyrics: list[dict] = []
     key_and_time_changes: list[dict] = []
 
@@ -54,6 +56,15 @@ def summarize_semantics(root: ET.Element, ns: str, *, score_sha256: str) -> Sema
                         "repeat": rep.attrib.get("direction") if rep is not None else None,
                         "ending_number": end.attrib.get("number") if end is not None else None,
                         "ending_type": end.attrib.get("type") if end is not None else None,
+                    }
+                )
+            for ferm in barline.findall(ns + "fermata"):
+                fermatas.append(
+                    {
+                        "measure": st.ordinal,
+                        "label": st.number,
+                        "location": loc,
+                        "type": ferm.attrib.get("type", "upright"),
                     }
                 )
 
@@ -112,6 +123,31 @@ def summarize_semantics(root: ET.Element, ns: str, *, score_sha256: str) -> Sema
                         )
 
         for note in st.element.findall(ns + "note"):
+            n_staff = note.findtext(ns + "staff") or "1"
+            n_voice = note.findtext(ns + "voice") or "1"
+            for nots in note.findall(ns + "notations"):
+                for orn in nots.findall(ns + "ornaments"):
+                    marks = [split_ns(c.tag)[1] for c in orn]
+                    if marks:
+                        ornaments.append(
+                            {
+                                "measure": st.ordinal,
+                                "label": st.number,
+                                "staff": n_staff,
+                                "voice": n_voice,
+                                "marks": marks,
+                            }
+                        )
+                for ferm in nots.findall(ns + "fermata"):
+                    fermatas.append(
+                        {
+                            "measure": st.ordinal,
+                            "label": st.number,
+                            "staff": n_staff,
+                            "voice": n_voice,
+                            "type": ferm.attrib.get("type", "upright"),
+                        }
+                    )
             for lyr in note.findall(ns + "lyric"):
                 txt = (lyr.findtext(ns + "text") or "").strip()
                 if txt and _DYNAMIC_LIKE_RE.match(txt):
@@ -133,6 +169,8 @@ def summarize_semantics(root: ET.Element, ns: str, *, score_sha256: str) -> Sema
         dynamics=dynamics,
         pedals=pedals,
         octave_shifts=octave_shifts,
+        ornaments=ornaments,
+        fermatas=fermatas,
         dynamic_like_lyrics=dynamic_like_lyrics,
         unprinted_dynamic_overrides=unprinted,
         key_and_time_changes=key_and_time_changes,

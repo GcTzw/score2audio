@@ -147,12 +147,47 @@ def _extract_generic_smufl(pdf) -> tuple[list[list[int]], list[dict]]:
             )
             sys_heads[best_i].append(h)
 
+        sys_bases: list[int] = []
+        base_before_page = sum(map(len, pages))
         for s_i, (_, _, _, _, xs) in enumerate(systems):
+            sys_bases.append(base_before_page + len(page_counts))
             bins = [sum(a - 2 <= h["x0"] < b - 2 for h in sys_heads[s_i]) for a, b in itertools.pairwise(xs)]
             if sum(bins) != len(sys_heads[s_i]):
                 raise ValueError(f"第 {p_num} 頁有音頭超出小節範圍。")
             page_counts.extend(bins)
         pages.append(page_counts)
+
+        # Extract SMuFL metronome tempo marks (e.g., Leland / Bravura ♩ = 125)
+        for q in page.chars:
+            if q["text"] not in (SMUFL_QUARTER_METRONOME, "\U0001d15f", "\u2669"):
+                continue
+            cand_sys = [
+                s_i
+                for s_i, (_, _, yt, _, _) in enumerate(systems)
+                if 0 <= yt - q["top"] <= 65
+            ]
+            if not cand_sys:
+                continue
+            s_i = min(cand_sys, key=lambda idx_s: abs(systems[idx_s][2] - q["top"]))
+            nearby = sorted(
+                (
+                    c
+                    for c in page.chars
+                    if abs(c["top"] - q["top"]) <= 12
+                    and q["x1"] - 2.0 <= c["x0"] <= q["x1"] + 65.0
+                    and c["text"].strip()
+                ),
+                key=lambda c: c["x0"],
+            )
+            joined_txt = "".join(c["text"].strip() for c in nearby)
+            m_bpm = re.match(r"=?(\d{2,3})", joined_txt)
+            if not m_bpm or "=" not in joined_txt[:4]:
+                continue
+            bpm = int(m_bpm.group(1))
+            xs = systems[s_i][4]
+            bar = max(0, min(len(xs) - 2, bisect_right(xs, q["x0"]) - 1))
+            if 15 <= bpm <= 600:
+                tempi.append({"ordinal": sys_bases[s_i] + bar + 1, "quarterBpm": bpm})
     return pages, tempi
 
 
@@ -258,13 +293,21 @@ def extract_vector_reference(pdf_path: Path) -> dict:
         elif any(c.get("text") in SMUFL_NOTEHEADS for c in first_chars):
             pages, tempi = _extract_generic_smufl(pdf)
             layout = "SMuFL grand-staff vector layout"
-            coverage = "not_supported"
+            coverage = "explicit-quarter-equals-candidates-only"
+            all_chars = [c.get("text", "") for pg in pdf.pages for c in pg.chars]
+            smufl_marks = {
+                "trills": sum(1 for ch in all_chars if ch in ("\ue566", "\ue59d", "\ue59e")),
+                "mordents": sum(1 for ch in all_chars if ch in ("\ue56c", "\ue56d", "\ue56e", "\ue56f")),
+                "fermatas": sum(1 for ch in all_chars if ch in ("\ue4c0", "\ue4c1", "\ue4c2", "\ue4c3", "\ue4c4", "\ue4c5")),
+                "repeatDots": sum(1 for ch in all_chars if ch == "\ue044"),
+                "dynamicsGlyphs": sum(1 for ch in all_chars if "\ue520" <= ch <= "\ue53f"),
+            }
         else:
             raise ValueError("此 PDF 不含已支援的向量樂譜字型（可能為掃描譜或未支援排版）。")
 
     if not pages:
         raise ValueError("沒有可辨識的正譜頁。")
-    return {
+    out = {
         "schema": "score2audio-review-v2",
         "sourceSha256": digest,
         "layout": layout,
@@ -272,3 +315,6 @@ def extract_vector_reference(pdf_path: Path) -> dict:
         "pages": pages,
         "tempoCandidates": tempi,
     }
+    if layout == "SMuFL grand-staff vector layout":
+        out["smuflMarks"] = smufl_marks
+    return out
