@@ -122,6 +122,45 @@ def read_midi(path: Path) -> dict:
     }
 
 
+def _onset_shift(gold: Counter, actual: Counter, q: int) -> dict | None:
+    """Find the longest run of matching chords displaced by up to two quarters."""
+    def chords(notes):
+        groups = {}
+        for (tick, pitch), count in notes.items():
+            groups.setdefault(tick, {})[pitch] = count
+        return groups
+
+    expected, observed = chords(gold), chords(actual)
+    ticks = sorted(observed)
+    runs = {}
+    best = None
+    for t in sorted(expected):
+        current = {}
+        first = bisect_left(ticks, t - 2 * q)
+        last = bisect_right(ticks, t + 2 * q)
+        # Bound work even on densely packed or malformed MIDI.
+        if last - first <= 64:
+            for i in range(first, last):
+                shift = ticks[i] - t
+                if not shift or observed[ticks[i]] != expected[t]:
+                    continue
+                start, length, prev, changed = runs.get(shift, (t, 0, i - 1, 0))
+                if prev != i - 1:
+                    start, length, changed = t, 0, 0
+                length += 1
+                changed += observed.get(t) != expected[t]
+                current[shift] = start, length, i, changed
+                if length >= 6 and changed * 2 >= length and (not best or length > best[0]):
+                    best = length, start, shift, t
+        runs = current
+    if best:
+        length, start, shift, end = best
+        return {"expected_start": str(Fraction(start, q)), "expected_last": str(Fraction(end, q)),
+                "actual_start": str(Fraction(start + shift, q)), "offset_quarters": str(Fraction(shift, q)),
+                "matching_onsets": length}
+    return None
+
+
 def summarize_midi(result: dict, expected: dict | None = None) -> dict:
     notes = result["notes"]
     q = result["ticksPerQuarter"]
@@ -157,6 +196,14 @@ def summarize_midi(result: dict, expected: dict | None = None) -> dict:
     actual = Counter((t, p) for t, p, _, _ in notes)
     gold = Counter((to_tick(qt), p) for qt, p in expected["noteOns"])
     if gold != actual:
+        shift = _onset_shift(gold, actual, q)
+        if shift:
+            for key in ("expected_start", "actual_start"):
+                t = Fraction(shift[key])
+                shift[key + "_measure"] = next(
+                    (s["measure"] for s in expected.get("measureSpans", [])
+                     if Fraction(s["start"]) <= t < Fraction(s["end"])), None)
+            summary["onset_shift"] = shift
         failures.append(
             {
                 "kind": "pitch/onset",

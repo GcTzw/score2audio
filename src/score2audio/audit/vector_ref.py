@@ -12,6 +12,29 @@ from score2audio.errors import ExitCode, Score2AudioError
 from score2audio.workspace import sha256_file
 from score2audio.xml_score import MAX_PDF_PAGES
 
+def staff_candidates(lines: list[dict]) -> list[dict]:
+    """Recover complete five-line groups when long expression lines interfere."""
+    if len(lines) % 10 == 0:
+        return lines
+    keep = []
+    i = 0
+    while i + 5 <= len(lines):
+        group = lines[i:i + 5]
+        gap = (group[-1]["top"] - group[0]["top"]) / 4
+        if gap > 1 and all(
+            abs(line["top"] - group[0]["top"] - j * gap) < gap * 0.1
+            and abs(line["x0"] - group[0]["x0"]) < gap
+            and abs(line["x1"] - group[0]["x1"]) < gap
+            for j, line in enumerate(group)
+        ):
+            keep.extend(group)
+            i += 5
+        else:
+            i += 1
+    # Never silently discard an entire damaged staff.
+    return keep if len(keep) % 10 == 0 and len(lines) - len(keep) < 5 else []
+
+
 # Standard SMuFL codepoints (Bravura, Leland, Petaluma, Finale Maestro, etc.)
 SMUFL_NOTEHEADS = frozenset(chr(x) for x in (0xE0A2, 0xE0A3, 0xE0A4))
 SMUFL_TREBLE_CLEF = "\ue050"
@@ -96,6 +119,7 @@ def _extract_generic_smufl(pdf) -> tuple[list[list[int]], list[dict]]:
                 else:
                     joined.append((a, b))
             staff_lines.extend({"x0": a, "x1": b, "top": y} for a, b in joined if b - a > page.width * 0.35)
+        staff_lines = staff_candidates(staff_lines)
         if not staff_lines or len(staff_lines) % 10 != 0:
             raise ValueError(f"第 {p_num} 頁不是可確認的 SMuFL 鋼琴雙譜表向量排版。")
 
@@ -141,9 +165,12 @@ def _extract_generic_smufl(pdf) -> tuple[list[list[int]], list[dict]]:
         page_counts: list[int] = []
         sys_heads: list[list[dict]] = [[] for _ in systems]
         for h in heads:
+            # SMuFL noteheads are centred on the glyph origin, not the font box.
+            matrix = h.get("matrix")
+            y = page.height - matrix[5] if matrix and not getattr(page, "rotation", 0) else h["top"]
             best_i = min(
                 range(len(systems)),
-                key=lambda s_i: abs(h["top"] - (systems[s_i][2] + systems[s_i][3]) / 2),
+                key=lambda s_i: abs(y - (systems[s_i][2] + systems[s_i][3]) / 2),
             )
             sys_heads[best_i].append(h)
 

@@ -85,6 +85,7 @@ class CropBox:
     y0: float
     x1: float
     y1: float
+    ledger_depth: float = 0.0
 
 
 _CODE_TO_ALLOWED_OPS: dict[str, list[AllowedPatchOp]] = {
@@ -109,6 +110,7 @@ _CODE_TO_ALLOWED_OPS: dict[str, list[AllowedPatchOp]] = {
         "set_key_signature",
         "set_octave_shift",
     ],
+    "MEASURE_DURATION_UNDERFILL": ["replace_measure_voice", "set_note_duration", "add_note_or_rest"],
     "MEASURE_DURATION_OVERFLOW": [
         "replace_measure_voice",
         "set_note_duration",
@@ -179,8 +181,9 @@ def _close(a: float, b: float, tol: float = 0.75) -> bool:
     return abs(a - b) <= tol
 
 
-def _extract_source_boxes(pdf_path: Path) -> list[CropBox] | None:
+def _extract_source_boxes(pdf_path: Path, *, evidence: list | None = None) -> list[CropBox] | None:
     try:
+        from score2audio.audit.vector_ref import staff_candidates
         import pdfplumber  # type: ignore[import-not-found]
     except ImportError:
         return None
@@ -203,6 +206,7 @@ def _extract_source_boxes(pdf_path: Path) -> list[CropBox] | None:
                         else:
                             joined.append((a, b))
                     lines.extend({"x0": a, "x1": b, "top": y} for a, b in joined if b - a > page.width * 0.35)
+                lines = staff_candidates(lines)
                 if not lines or len(lines) % 10 != 0:
                     return None
                 for i in range(0, len(lines), 10):
@@ -237,7 +241,15 @@ def _extract_source_boxes(pdf_path: Path) -> list[CropBox] | None:
                         if any(0 < x - first < 6 for x in dots) and not any(0 < first - x < 8 for x in dots):
                             xs.pop(1)
                     for a, b in zip(xs, xs[1:]):
-                        out.append(CropBox(page.page_number - 1, a, yt, b, yb))
+                        gap = (yb - bottom[0]["top"]) / 4
+                        depth = max((line["top"] - yb for line in page.lines
+                                     if a <= line["x0"] < b and line["height"] < 0.2
+                                     and gap <= line["width"] <= 4 * gap
+                                     and yb < line["top"] <= yb + 10 * gap), default=0.0)
+                        out.append(CropBox(page.page_number - 1, a, yt, b, yb, depth))
+                    if evidence is not None:
+                        from score2audio.audit.source_marks import system_marks
+                        evidence.extend(system_marks(page, xs, yt, yb, len(out) - len(xs) + 2))
         return out or None
     except Exception:
         return None
@@ -283,7 +295,7 @@ def _render_source_crop(pdf_path: Path, box: CropBox, dest: Path) -> Path | None
             left = max(0.0, box.x0 - 52.0)
             right = min(float(w), box.x1 + 31.0)
             top = max(0.0, box.y0 - max(54.0, box_h * 0.28))
-            bottom = min(float(h), box.y1 + max(64.0, box_h * 0.36))
+            bottom = min(float(h), box.y1 + max(64.0, box_h * 0.36, box.ledger_depth + 24))
             im = page.render(scale=SOURCE_ZOOM, crop=(left, h - bottom, w - right, top)).to_pil()
             if im.width * im.height > MAX_IMAGE_PIXELS:
                 return None
@@ -291,7 +303,7 @@ def _render_source_crop(pdf_path: Path, box: CropBox, dest: Path) -> Path | None
                 (box.x0 - left) * SOURCE_ZOOM,
                 (box.y0 - top - 34.0) * SOURCE_ZOOM,
                 (box.x1 - left) * SOURCE_ZOOM,
-                (box.y1 - top + 28.0) * SOURCE_ZOOM,
+                (box.y1 - top + max(28.0, box.ledger_depth + 10)) * SOURCE_ZOOM,
             )
             return _save_framed_crop(im, (0, 0, im.width, im.height), local, dest)
         finally:
@@ -579,13 +591,13 @@ def _render_omr_source_crops(
                     box_h = max(1.0, box.y1 - box.y0)
                     pad_left = max(48.0, box_w * 0.24)
                     pad_right = max(24.0, box_w * 0.14)
-                    pad_top = max(56.0, box_h * 0.28)
-                    pad_bottom = max(72.0, box_h * 0.36)
+                    pad_top = max(72.0, box_h * 0.40)
+                    pad_bottom = max(96.0, box_h * 0.58)
                     dest = crops_dir / f"m{ord_num:04d}-source.png"
                     _save_framed_crop(
                         im,
                         (box.x0 - pad_left, box.y0 - pad_top, box.x1 + pad_right, box.y1 + pad_bottom),
-                        (box.x0, box.y0 - pad_top * 0.45, box.x1, box.y1 + pad_bottom * 0.55),
+                        (box.x0, box.y0 - pad_top * 0.45, box.x1, box.y1 + pad_bottom * 0.80),
                         dest,
                     )
                     rendered[ord_num] = dest

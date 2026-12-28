@@ -371,6 +371,7 @@ def extract_measure_events(
     divisions: int,
     *,
     ordinal: int = 1,
+    forward_ends: list[Fraction] | None = None,
 ) -> tuple[list[NoteEvent], int]:
     """Extract ordered NoteEvents in exact quarter-note Fractions for one measure."""
     div = max(1, divisions)
@@ -389,6 +390,8 @@ def extract_measure_events(
         elif local == "forward":
             dur = _safe_int_duration(child.findtext(ns + "duration"))
             t += Fraction(dur, div)
+            if forward_ends is not None:
+                forward_ends.append(t)
         elif local == "note":
             is_chord = child.find(ns + "chord") is not None
             is_grace = child.find(ns + "grace") is not None

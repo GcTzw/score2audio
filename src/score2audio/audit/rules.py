@@ -206,6 +206,32 @@ def inspect_unprinted_dynamics(root: ET.Element, ns: str) -> list[Issue]:
     return issues
 
 
+def inspect_measure_underfills(root: ET.Element, ns: str) -> list[Issue]:
+    """Review short interior bars only when a simple meter is explicit."""
+    states = iter_measure_states(root, ns)
+    issues = []
+    metered = False
+    for st in states:
+        for time in st.element.findall(f"{ns}attributes/{ns}time"):
+            metered = (len(time.findall(ns + "beats")) == 1
+                       and all((time.findtext(ns + key) or "").isdigit()
+                               and int(time.findtext(ns + key)) > 0 for key in ("beats", "beat-type")))
+        if not metered or st.implicit or st.number == "0" or st.ordinal in (1, len(states)):
+            continue
+        ends = []
+        events, _ = extract_measure_events(st.element, ns, st.divisions, forward_ends=ends)
+        ends.extend(ev.onset + ev.duration for ev in events if not ev.grace)
+        span = max(ends, default=Fraction(0))
+        if 0 < span < st.expected_quarters:
+            issues.append(Issue(
+                code="MEASURE_DURATION_UNDERFILL", severity="warning", measure=st.number,
+                measure_ordinal=st.ordinal, page=st.page,
+                detail=f"全小節最遠終點 {span} 拍，拍號預期 {st.expected_quarters} 拍，"
+                       f"短少 {st.expected_quarters - span} 拍（四分音符）。請核對休止、分割小節及後續起音偏移。",
+            ))
+    return issues
+
+
 def inspect_measure_duration_overflows(root: ET.Element, ns: str) -> list[Issue]:
     """Flag measures where any voice exceeds the active time signature (by note sum or backup/forward timeline end)."""
     issues: list[Issue] = []

@@ -1,12 +1,14 @@
 """Extract structured performance semantics summary for AI Pass 2 review."""
 from __future__ import annotations
 
+from collections import defaultdict
+from fractions import Fraction
 import re
 from xml.etree import ElementTree as ET
 
 from score2audio.audit.rules import inspect_unprinted_dynamics
 from score2audio.models import SemanticsSummary
-from score2audio.xml_score import iter_measure_states, split_ns
+from score2audio.xml_score import extract_measure_events, iter_measure_states, split_ns
 
 _DYNAMIC_LIKE_RE = re.compile(
     r"^(ppp|pp|p|mp|mf|f|ff|fff|fp|sf|sfz|fz|rfz|cresc\.?|dim\.?|rit\.?|accel\.?)$",
@@ -29,7 +31,24 @@ def summarize_semantics(root: ET.Element, ns: str, *, score_sha256: str) -> Sema
     prev_fifths: int | None = None
     prev_time: tuple[int, int] | None = None
 
+    note_review = []
     for st in states:
+        groups = defaultdict(list)
+        events, _ = extract_measure_events(st.element, ns, st.divisions)
+        for ev in events:
+            if ev.grace or ev.midi_pitch is None:
+                continue
+            groups[ev.staff, ev.voice, ev.onset].append(ev)
+            if 0 < ev.duration < Fraction(1, 4) and ev.element.find(ns + "time-modification") is None:
+                note_review.append(dict(measure=st.ordinal, staff=ev.staff, voice=ev.voice,
+                                        onset=str(ev.onset), kind="short_note", duration=str(ev.duration)))
+        for (staff, voice, onset), group in groups.items():
+            for side in ("start", "stop"):
+                tied = sum(any(t.get("type") == side for t in ev.element.findall(ns + "tie"))
+                           for ev in group)
+                if 0 < tied < len(group):
+                    note_review.append(dict(measure=st.ordinal, staff=staff, voice=voice, onset=str(onset),
+                                            kind="partial_chord_tie", side=side, tied=tied, total=len(group)))
         if prev_fifths != st.fifths or prev_time != (st.beats, st.beat_type):
             key_and_time_changes.append(
                 {
@@ -168,6 +187,7 @@ def summarize_semantics(root: ET.Element, ns: str, *, score_sha256: str) -> Sema
         repeats_and_endings=repeats_and_endings,
         dynamics=dynamics,
         pedals=pedals,
+        note_review=note_review,
         octave_shifts=octave_shifts,
         ornaments=ornaments,
         fermatas=fermatas,

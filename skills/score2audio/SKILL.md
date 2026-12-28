@@ -69,6 +69,10 @@ score2audio apply "<job_dir>" --patch "<patch_file>" --min-confidence 0.85 --jso
 score2audio semantics "<job_dir>" --json
 ```
 Inspect the structured semantics summary:
+
+- Review `source_review` against the crops. Check ending numbers above the staff and repeat dots before interpreting lower lines as endings. Inspect pedal hooks below the staff, lyric positions, and supported dynamic glyphs. Missing glyphs alone never justify removal.
+- Check `note_review` for partial chord ties and short notes. Confirm low ledger lines are fully visible before approving pitch.
+- When `midi_check.onset_shift` is present, check both start measures and the preceding bar for `MEASURE_DURATION_UNDERFILL` before fixing individual deltas. Recompare all notes after correcting timing.
 - Check `repeats_and_endings`: verify forward/backward repeats and 1st/2nd endings are properly paired. To remove a spurious OMR ending/repeat while keeping final barlines intact, emit `set_repeat_or_ending` with a `before` lock (e.g. `before: {"location": "left", "ending_number": "1", "ending_type": "start"}`) and `after: {"location": "left", "remove_ending": true}` (or `"remove_repeat": true`).
 - Check `tempo_marks`: verify explicit printed tempos are present and placed at the intended measures (cross-check `tempoCandidates` from `reference.vector.json` when available).
 - Check `ornaments`, `fermatas`, and `dynamics` density: Audiveris often hallucinates trills, inverted mordents, fermatas, or excess `p`/`f` dynamics from lyrics or non-music glyphs. Cross-check against source crops and (for vector PDFs) `smuflMarks` / glyph font positions in `reference.vector.json`. Remove verified false markings safely via `remove_spurious_marks` with exact `before` locks (`dynamics`, `ornaments`, `holds`) and `after` (`keep_dynamics`, optional `keep_ornaments` / `keep_holds`).

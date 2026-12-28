@@ -27,11 +27,11 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=10,
-                check=False,
+                check=True,
             )
         else:
             os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         try:
             proc.kill()
         except OSError:

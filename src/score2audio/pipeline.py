@@ -17,6 +17,7 @@ from score2audio.adapters.omr import build_omr_adapter
 from score2audio.audit.compare import compare_scores
 from score2audio.audit.rules import (
     assign_issue_ids,
+    inspect_measure_underfills,
     inspect_measure_duration_overflows,
     inspect_measure_timeline_corruption,
     inspect_quality,
@@ -188,6 +189,7 @@ def _collect_raw_audit_issues(
     q_res = inspect_quality(root, ns, reference_path=ref_path, source_pdf=pdf_path)
     issues = list(q_res.issues)
     issues.extend(inspect_repeats_and_endings(root, ns))
+    issues.extend(inspect_measure_underfills(root, ns))
     issues.extend(inspect_measure_duration_overflows(root, ns))
     issues.extend(inspect_measure_timeline_corruption(root, ns))
     issues.extend(inspect_register_and_texture(root, ns))
@@ -586,6 +588,13 @@ def semantics_job(ws: JobWorkspace) -> tuple[SemanticsSummary, Path]:
         raise Score2AudioError(ExitCode.INPUT_ERROR, "工作目錄沒有 active MusicXML。")
     root, ns, _ = read_score_file(score_path)
     summary = summarize_semantics(root, ns, score_sha256=sha256_file(score_path))
+    pdf = ws.resolve_rel(manifest.pdf_path, allow_external=True)
+    if pdf and pdf.is_file() and manifest.pdf_sha256:
+        from score2audio.audit.source_marks import review_source
+        if sha256_file(pdf) == manifest.pdf_sha256:
+            summary.source_review = review_source(pdf, summary)
+        else:
+            summary.source_review = {"status": "pdf_hash_mismatch"}
     out_path = write_json_atomic(ws.audits_dir / f"semantics-v{manifest.version:03d}.json", summary)
     manifest.state = "SEMANTIC_REVIEWED"
     ws.save_manifest(manifest)

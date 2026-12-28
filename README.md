@@ -315,6 +315,10 @@ score2audio oracle compare "D:\Scores\reference" "D:\Scores\candidate.mid" --for
 score2audio render "D:\Scores\job-01" --format mp3 --strict --oracle "D:\Scores\reference\oracle.json" --json
 ```
 
+- 若 `audit` 列出 `MEASURE_DURATION_UNDERFILL`，請先核對該小節的休止符與聲部終點。這項警告只檢查有明確單一拍號的內部小節，略過首尾、隱含小節與第 0 小節。即使 MIDI 覆蓋率達 100%，辨識譜本身仍可能少拍。
+- `midi_check.onset_shift` 標出最長的連續同音高組合偏移（搜尋前後兩拍，至少六組起音，至少一半與原位置不同）。`offset_quarters` 以實際位置減預期位置，負數代表提早。先從兩個起點附近查起，修正後重跑完整比對。
+- `semantics` 的 `note_review` 列出和弦內部分延音及短於十六分音符的非連音音符。`source_review` 會在原譜雜湊相符且向量小節數一致時，比對支援的力度字形、列出缺少對應字形的裝飾音與延長記號，並提示全譜找不到反覆點的反覆房。掃描譜、未支援字型或特殊排版可能漏報。
+- `pedal_candidate` 以譜表下方折線推測踩踏、換踏和放踏位置，座標為 PDF 點。請先對照原譜，再以獨立的 v2 `pedalTransitions` 驗收 MIDI。所有候選僅供複核，不會自動修改樂譜。
 - `oracle compare --panel` 會產出離線可開的 `comparison.html`；加上 `--job <job_dir>` 會在同一頁面並排顯示「原譜裁圖 / 初次辨識 / 目前版本 / 獨立讀譜事件 / 差異明細」。
 - `render --oracle` 會強制核對 `oracle.json` 的 `provenance.pdf_sha256` 與小節數是否與當前工作完全一致，防止誤拿別份樂譜的基準檔驗收。
 

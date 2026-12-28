@@ -73,6 +73,11 @@ def compare_panel(root: Path, reading: Reading, report: dict, job: Path | None) 
             'img{max-width:100%}pre{white-space:pre-wrap}</style>',
             f'<h1>逐音複核 · {report["status"]}</h1>',
             '<p>位置以小節序號及四分音符拍表示。音高以 MIDI 編號表示。</p>']
+    shift = report["midi_check"].get("onset_shift")
+    if shift:
+        html.append(f'<p>優先核對第 {shift["actual_start_measure"]} 至 {shift["expected_start_measure"]} 小節附近。'
+                    f'從預期第 {shift["expected_start"]} 拍起，連續 {shift["matching_onsets"]} 組起音'
+                    f'偏移 {shift["offset_quarters"]} 拍（實際減預期）。</p>')
     with TemporaryDirectory() as tmp:
         columns = {}
         if job:

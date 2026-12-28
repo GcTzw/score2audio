@@ -303,6 +303,8 @@ class SemanticsSummary(BaseModel):
     octave_shifts: list[dict[str, Any]] = Field(default_factory=list)
     ornaments: list[dict[str, Any]] = Field(default_factory=list)
     fermatas: list[dict[str, Any]] = Field(default_factory=list)
+    source_review: dict[str, Any] = Field(default_factory=dict)
+    note_review: list[dict[str, Any]] = Field(default_factory=list)
     dynamic_like_lyrics: list[dict[str, Any]] = Field(default_factory=list)
     unprinted_dynamic_overrides: list[dict[str, Any]] = Field(default_factory=list)
     key_and_time_changes: list[dict[str, Any]] = Field(default_factory=list)
