@@ -71,6 +71,8 @@ score2audio semantics "<job_dir>" --json
 Inspect the structured semantics summary:
 
 - Review `source_review` against the crops. Check ending numbers above the staff and repeat dots before interpreting lower lines as endings. Inspect pedal hooks below the staff, lyric positions, and supported dynamic glyphs. Missing glyphs alone never justify removal.
+- Use `pitch_ties` on individual pitches in `replace_measure_voice` events. For `restore_printed_notation`, lock the staff's pitched note count and locate the printed arpeggiate or fermata by onset. Use `replace_octave_boundaries` with a complete `before.shifts` snapshot and beat-aligned `after.boundaries`. Check both sides of system breaks.
+- Inspect `wedge_issues` and verify printed crescendo or diminuendo endpoints via independent velocity relations. Record source-backed rolls in measure `arpeggios` with onset, MIDI pitches, direction and max_spread in quarters before freezing the reading. Keep candidate timing out of the independent reading.
 - Check `note_review` for partial chord ties and short notes. Confirm low ledger lines are fully visible before approving pitch.
 - When `midi_check.onset_shift` is present, check both start measures and the preceding bar for `MEASURE_DURATION_UNDERFILL` before fixing individual deltas. Recompare all notes after correcting timing.
 - Check `repeats_and_endings`: verify forward/backward repeats and 1st/2nd endings are properly paired. To remove a spurious OMR ending/repeat while keeping final barlines intact, emit `set_repeat_or_ending` with a `before` lock (e.g. `before: {"location": "left", "ending_number": "1", "ending_type": "start"}`) and `after: {"location": "left", "remove_ending": true}` (or `"remove_repeat": true`).

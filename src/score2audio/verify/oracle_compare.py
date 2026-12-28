@@ -42,6 +42,9 @@ def compare(reading: Reading, midi: Path, selected: set[int], version: str) -> d
     result = summarize_midi(actual, expected)
     differences = []
     for failure in result["failures"]:
+        if failure["kind"] == "arpeggio":
+            span = locate(Fraction(failure["onset"]))
+            failure["measure"] = span["measure"] if span else None
         if failure["kind"] != "pitch/onset":
             continue
         for kind in ("missing", "extra"):
@@ -64,6 +67,8 @@ def compare(reading: Reading, midi: Path, selected: set[int], version: str) -> d
 def compare_panel(root: Path, reading: Reading, report: dict, job: Path | None) -> str:
     """Embed only affected bars, or the selected bars on a successful spot check."""
     targets = {d["measure"] for d in report["differences"] if d["measure"]}
+    targets.update(f["measure"] for f in report["midi_check"]["failures"]
+                   if f["kind"] == "arpeggio" and f.get("measure"))
     if not targets:
         targets.update(report["measures"])
     html = ['<!doctype html><html lang="zh-Hant"><meta charset="utf-8">',

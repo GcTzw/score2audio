@@ -161,6 +161,55 @@ def _onset_shift(gold: Counter, actual: Counter, q: int) -> dict | None:
     return None
 
 
+def validate_arpeggios(groups, attacks, spans):
+    """Require an unambiguous authored chord and a window inside its own bar."""
+    counts = Counter((Fraction(t), p) for t, p in attacks)
+    starts = [Fraction(s["start"]) for s in spans]
+    claimed = set()
+    for group in groups:
+        t = Fraction(group["onset"])
+        width = Fraction(group["max_spread"])
+        pitches = group["pitches"]
+        i = bisect_right(starts, t) - 1
+        if (i < 0 or not 0 < width <= 1 or t + width >= Fraction(spans[i]["end"])
+                or group["direction"] not in ("up", "down") or not 2 <= len(pitches) <= 32):
+            raise ValueError("琶音方向或展開範圍無效，須在同一小節內且最多一拍。")
+        for pitch in pitches:
+            if type(pitch) is not int or counts[t, pitch] != 1 or (t, pitch) in claimed:
+                raise ValueError("琶音須指定唯一且未重複使用的起音。")
+            claimed.add((t, pitch))
+
+
+def _match_arpeggios(expected, notes, q):
+    groups = expected["arpeggios"]
+    validate_arpeggios(groups, expected["noteOns"], expected.get("measureSpans", []))
+    times = {}
+    for t, p, _, _ in notes:
+        times.setdefault(p, []).append(t)
+    for values in times.values():
+        values.sort()
+    remap, matches, errors = {}, [], []
+    for group in groups:
+        start = Fraction(group["onset"]) * q
+        limit = start + Fraction(group["max_spread"]) * q
+        pitches = sorted(group["pitches"], reverse=group["direction"] == "down")
+        chord = []
+        for p in pitches:
+            ticks = times.get(p, [])
+            i = bisect_left(ticks, start)
+            if i == len(ticks) or ticks[i] > limit or (ticks[i], p) in remap:
+                break
+            if (not chord and ticks[i] != start) or (chord and ticks[i] <= chord[-1][0]):
+                break
+            chord.append((ticks[i], p))
+        if len(chord) != len(pitches):
+            errors.append({**group, "kind": "arpeggio"})
+            continue
+        remap.update(dict.fromkeys(chord, start))
+        matches.append({**group, "actual_spread": str(Fraction(chord[-1][0] - start, q))})
+    return [(remap.get((t, p), t), p, v, c) for t, p, v, c in notes], matches, errors
+
+
 def summarize_midi(result: dict, expected: dict | None = None) -> dict:
     notes = result["notes"]
     q = result["ticksPerQuarter"]
@@ -193,6 +242,9 @@ def summarize_midi(result: dict, expected: dict | None = None) -> dict:
         raise ValueError("驗收譜的格式不支援。")
 
     failures: list[dict] = []
+    if expected.get("arpeggios"):
+        notes, summary["matched_arpeggios"], errors = _match_arpeggios(expected, notes, q)
+        failures.extend(errors)
     actual = Counter((t, p) for t, p, _, _ in notes)
     gold = Counter((to_tick(qt), p) for qt, p in expected["noteOns"])
     if gold != actual:

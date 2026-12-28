@@ -391,6 +391,65 @@ def _check_before_pitch(ev: NoteEvent, before: dict | None) -> None:
         raise ValueError(f"before.octave 不符：實際 {ev.octave}，補丁預期 {before.get('octave')}。")
 
 
+def _octave_anchors(st, ns, staff):
+    bar = st.element
+    events, _ = extract_measure_events(bar, ns, st.divisions)
+    anchors = {}
+    positions = {el: i for i, el in enumerate(bar)}
+    for event in events:
+        if event.staff != staff or event.grace:
+            continue
+        if not event.chord:
+            anchors.setdefault(event.onset, positions[event.element])
+        end = event.onset + event.duration
+        if end == st.expected_quarters:
+            anchors[end] = positions[event.element] + 1
+    return anchors
+
+
+def _replace_octave_boundaries(st, ns, op):
+    """Place directions at actual XML cursor positions, including before a backup."""
+    bar = st.element
+    staff = op.target.staff or "1"
+    directions = []
+    snapshot = []
+    for direction in bar.findall(ns + "direction"):
+        shifts = direction.findall(f"{ns}direction-type/{ns}octave-shift")
+        if not shifts:
+            continue
+        if len(direction.findall(f"{ns}direction-type/*")) != 1 or direction.find(ns + "sound") is not None:
+            raise ValueError("無法移除混合記號的八度線。")
+        snapshot.append([direction.findtext(ns + "staff"), shifts[0].get("type"), shifts[0].get("number")])
+        directions.append(direction)
+    if snapshot != (op.before or {}).get("shifts"):
+        raise ValueError("before.shifts 與原八度線不符。")
+    boundaries = (op.after or {}).get("boundaries")
+    if not isinstance(boundaries, list):
+        raise ValueError("須提供 boundaries 清單。")
+    for direction in directions:
+        bar.remove(direction)
+    anchors = _octave_anchors(st, ns, staff)
+    previous = Fraction(-1)
+    pending = []
+    for pair in boundaries:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("八度線需指定 [拍位, 類型]。")
+        onset = parse_fraction(str(pair[0]))
+        kind = pair[1]
+        if (kind not in ("up", "down", "stop") or onset not in anchors
+                or not 0 <= onset <= st.expected_quarters or onset < previous
+                or (onset == st.expected_quarters and kind != "stop")):
+            raise ValueError("八度線須依序對齊譜表音符或小節終點。")
+        previous = onset
+        direction = ET.Element(ns + "direction")
+        dt = ET.SubElement(direction, ns + "direction-type")
+        ET.SubElement(dt, ns + "octave-shift", {"type": kind, "number": "1", "size": "8"})
+        ET.SubElement(direction, ns + "staff").text = staff
+        pending.append((anchors[onset], direction))
+    for pos, direction in sorted(reversed(pending), key=lambda item: -item[0]):
+        bar.insert(pos, direction)
+
+
 def _apply_single_op(
     root: ET.Element,
     ns: str,
@@ -407,6 +466,40 @@ def _apply_single_op(
     bar = st.element
     after = op.after or {}
     touched_rhythm: set[int] = set()
+
+    if op.op == "replace_octave_boundaries":
+        _replace_octave_boundaries(st, ns, op)
+        return touched_rhythm
+
+    if op.op == "restore_printed_notation":
+        mark = after.get("mark")
+        if mark not in ("arpeggiate", "fermata"):
+            raise ValueError("僅支援 arpeggiate 或 fermata。")
+        events, _ = extract_measure_events(bar, ns, st.divisions)
+        candidates = [e for e in events if e.staff == op.target.staff and e.midi_pitch is not None]
+        if len(candidates) != (op.before or {}).get("note_count"):
+            raise ValueError("譜表音符數與 before.note_count 不符。")
+        if "voice" in op.target.model_fields_set and op.target.voice:
+            candidates = [e for e in candidates if e.voice == op.target.voice]
+        if op.target.onset_quarter is not None:
+            onset = parse_fraction(op.target.onset_quarter)
+            candidates = [e for e in candidates if e.onset == onset]
+        idx = op.target.note_index or 0
+        if idx >= len(candidates):
+            raise ValueError("找不到演奏記號的目標音符。")
+        note = candidates[idx].element
+        if note.find(f"{ns}notations/{ns}{mark}") is not None:
+            raise ValueError("目標記號已存在。")
+        notations = note.find(ns + "notations")
+        if notations is None:
+            notations = ET.SubElement(note, ns + "notations")
+        attrs = {}
+        if "direction" in after:
+            if mark != "arpeggiate" or after["direction"] not in ("up", "down"):
+                raise ValueError("琶音方向須為 up 或 down。")
+            attrs["direction"] = after["direction"]
+        ET.SubElement(notations, ns + mark, attrs)
+        return touched_rhythm
 
     if op.op == "set_tempo":
         bpm = after.get("bpm") or after.get("quarterBpm")
@@ -559,7 +652,13 @@ def _apply_single_op(
             raise ValueError("replace_measure_voice 的 after.events 必須為事件清單。")
 
         # Extract existing timeline events grouped per voice (keeping chord tones glued to root)
-        existing_events, effective_div = extract_measure_events(bar, ns, st.divisions, ordinal=m_ord)
+        direction_times = {}
+        existing_events, effective_div = extract_measure_events(
+            bar, ns, st.divisions, ordinal=m_ord, direction_times=direction_times
+        )
+        anchored = {d: t for d, t in direction_times.items()
+                    if d.find(f"{ns}direction-type/{ns}octave-shift") is not None
+                    and d.find(ns + "offset") is None}
         before = op.before or {}
         existing_target_notes = [e for e in existing_events if e.voice == target_voice and not e.grace]
         if "note_count" in before and len(existing_target_notes) != int(before["note_count"]):
@@ -652,6 +751,12 @@ def _apply_single_op(
                 if not pitch_tokens:
                     raise ValueError(f"after.events[{ev_idx}] 非休止符事件須提供 pitch 或 pitches。")
 
+            pitch_ties = spec.get("pitch_ties", {})
+            if not isinstance(pitch_ties, dict) or any(
+                token not in pitch_tokens or state not in ("start", "stop", "both", "")
+                for token, state in pitch_ties.items()
+            ):
+                raise ValueError("pitch_ties 須以該和弦的音名指定 start、stop、both 或空字串。")
             parsed_events.append(
                 {
                     "onset": onset_q,
@@ -662,6 +767,7 @@ def _apply_single_op(
                     "note_type": note_type,
                     "dots": dots,
                     "tie": tie_spec,
+                    "pitch_ties": pitch_ties,
                     "staccato": staccato,
                     "print_object": print_object,
                     "stem": stem_spec,
@@ -696,9 +802,9 @@ def _apply_single_op(
                 ET.SubElement(n_el, ns + "staff").text = meta["staff"]
                 group_elems.append(n_el)
             else:
-                tie_spec = meta["tie"]
                 staccato = meta["staccato"]
                 for p_idx, tok in enumerate(meta["pitch_tokens"]):
+                    tie_spec = meta["pitch_ties"].get(tok, meta["tie"])
                     step, alter, octave = _parse_pitch_token(tok)
                     n_el = ET.Element(ns + "note")
                     if not meta["print_object"]:
@@ -759,7 +865,7 @@ def _apply_single_op(
         trailing: list[ET.Element] = []
         for child in list(bar):
             _, local = split_ns(child.tag)
-            if local in ("note", "backup", "forward"):
+            if child in anchored or local in ("note", "backup", "forward"):
                 continue
             if local == "barline" and (child.attrib.get("location") or "right") != "left":
                 trailing.append(child)
@@ -808,6 +914,12 @@ def _apply_single_op(
 
         rebuilt.extend(trailing)
         bar[:] = rebuilt
+        for direction, onset in reversed(list(anchored.items())):
+            staff = direction.findtext(ns + "staff") or "1"
+            pos = _octave_anchors(st, ns, staff).get(onset)
+            if pos is None:
+                raise ValueError("重建聲部後找不到原八度線拍位，請先移除並於重建後還原。")
+            bar.insert(pos, direction)
         touched_rhythm.add(m_ord)
         return touched_rhythm
 

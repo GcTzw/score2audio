@@ -30,6 +30,9 @@ def parse_musescore_error_text(text: str) -> str | None:
     """Extract a concise failing-measure diagnostic summary from MuseScore log output."""
     if not text:
         return None
+    for line in reversed(text.splitlines()):
+        if "Spanner::setTick2" in line and "ASSERT FAILED" in line:
+            return f"MuseScore 跨音符記號終點早於起點，請核對八度線與漸強弱線。日誌摘錄 {line.strip()[:240]}"
     matched_lines = [
         _HTML_TAG_RE.sub("", line).strip()
         for line in text.splitlines()
@@ -113,7 +116,7 @@ def extract_musescore_failure_hint(
         if score_name in tail.lower() or _MS_MEASURE_RE.search(tail):
             hint = parse_musescore_error_text(tail)
             if hint:
-                return hint
+                return f"{hint} ({log_file.name})"
     return None
 
 

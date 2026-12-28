@@ -372,6 +372,7 @@ def extract_measure_events(
     *,
     ordinal: int = 1,
     forward_ends: list[Fraction] | None = None,
+    direction_times: dict[ET.Element, Fraction] | None = None,
 ) -> tuple[list[NoteEvent], int]:
     """Extract ordered NoteEvents in exact quarter-note Fractions for one measure."""
     div = max(1, divisions)
@@ -384,6 +385,12 @@ def extract_measure_events(
             d_val = _safe_positive_divisions(child.findtext(ns + "divisions"))
             if d_val is not None:
                 div = d_val
+        elif local == "direction" and direction_times is not None:
+            try:
+                offset = Fraction(child.findtext(ns + "offset") or "0")
+            except (ValueError, ZeroDivisionError):
+                offset = Fraction(0)
+            direction_times[child] = t + offset / div
         elif local == "backup":
             dur = _safe_int_duration(child.findtext(ns + "duration"))
             t -= Fraction(dur, div)

@@ -319,6 +319,10 @@ score2audio render "D:\Scores\job-01" --format mp3 --strict --oracle "D:\Scores\
 - `midi_check.onset_shift` 標出最長的連續同音高組合偏移（搜尋前後兩拍，至少六組起音，至少一半與原位置不同）。`offset_quarters` 以實際位置減預期位置，負數代表提早。先從兩個起點附近查起，修正後重跑完整比對。
 - `semantics` 的 `note_review` 列出和弦內部分延音及短於十六分音符的非連音音符。`source_review` 會在原譜雜湊相符且向量小節數一致時，比對支援的力度字形、列出缺少對應字形的裝飾音與延長記號，並提示全譜找不到反覆點的反覆房。掃描譜、未支援字型或特殊排版可能漏報。
 - `pedal_candidate` 以譜表下方折線推測踩踏、換踏和放踏位置，座標為 PDF 點。請先對照原譜，再以獨立的 v2 `pedalTransitions` 驗收 MIDI。所有候選僅供複核，不會自動修改樂譜。
+- 若原譜明示琶音，可在獨立讀譜的小節加入 `"arpeggios": [{"onset":"0","pitches":[60,64,67],"direction":"up","max_spread":"1/4"}]`。拍位與展開上限均以四分音符為單位。第一音須準時，其餘各音依 `up` 或 `down` 依序起奏，展開上限最多一拍，且須落在小節內。未指定的音仍逐音精確比對。報告的 `matched_arpeggios` 列出實際展開長度。
+- `replace_measure_voice` 可在事件中用 `"pitch_ties":{"E4":"start"}` 只延長和弦中的指定音。`restore_printed_notation` 用 `before.note_count` 鎖定該譜表有音高的音符數，指定 `target.staff`、`onset_quarter` 及 `after.mark`（`arpeggiate` 或 `fermata`）。
+- `replace_octave_boundaries` 會替換整個小節的八度線端點。`before.shifts` 依 XML 順序列出原有的 [譜表、類型、編號]，例如 `[["1","down","1"]]`。`after.boundaries` 以 `[["3/2","down"],["4","stop"]]` 指定目標譜表的拍位與類型。可在不同小節分別放置起點與終點，產生的八度線編號為 1、大小為 8。
+- `semantics` 的 `wedges` 和 `wedge_issues` 記錄漸強弱線的拍位、缺失端點、重疊及長度異常。可用獨立讀譜的 `velocityGap` 驗收指定起音的力度差。
 - `oracle compare --panel` 會產出離線可開的 `comparison.html`；加上 `--job <job_dir>` 會在同一頁面並排顯示「原譜裁圖 / 初次辨識 / 目前版本 / 獨立讀譜事件 / 差異明細」。
 - `render --oracle` 會強制核對 `oracle.json` 的 `provenance.pdf_sha256` 與小節數是否與當前工作完全一致，防止誤拿別份樂譜的基準檔驗收。
 

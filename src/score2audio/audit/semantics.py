@@ -31,10 +31,13 @@ def summarize_semantics(root: ET.Element, ns: str, *, score_sha256: str) -> Sema
     prev_fifths: int | None = None
     prev_time: tuple[int, int] | None = None
 
+    wedges, wedge_issues = [], []
+    active_wedges = {}
     note_review = []
     for st in states:
         groups = defaultdict(list)
-        events, _ = extract_measure_events(st.element, ns, st.divisions)
+        direction_times = {}
+        events, _ = extract_measure_events(st.element, ns, st.divisions, direction_times=direction_times)
         for ev in events:
             if ev.grace or ev.midi_pitch is None:
                 continue
@@ -122,6 +125,26 @@ def summarize_semantics(root: ET.Element, ns: str, *, score_sha256: str) -> Sema
                                 "type": child.attrib.get("type"),
                             }
                         )
+                    elif local == "wedge":
+                        number = child.get("number", "1")
+                        kind = child.get("type")
+                        key = staff, number
+                        mark = dict(measure=st.ordinal, staff=staff, number=number, type=kind)
+                        mark["onset"] = str(direction_times[direction])
+                        wedges.append(mark)
+                        if kind in ("crescendo", "diminuendo"):
+                            if key in active_wedges:
+                                wedge_issues.append(dict(active_wedges[key], issue="overlap"))
+                            active_wedges[key] = mark
+                        elif key not in active_wedges:
+                            wedge_issues.append(dict(mark, issue="missing_start"))
+                        elif kind == "stop":
+                            start = active_wedges.pop(key)
+                            start["end_measure"] = st.ordinal
+                            start["end_onset"] = mark["onset"]
+                            if (start["measure"] == st.ordinal
+                                    and Fraction(mark["onset"]) <= Fraction(start["onset"])):
+                                wedge_issues.append(dict(start, issue="nonpositive_span"))
                     elif local == "octave-shift":
                         octave_shifts.append(
                             {
@@ -130,6 +153,7 @@ def summarize_semantics(root: ET.Element, ns: str, *, score_sha256: str) -> Sema
                                 "staff": staff,
                                 "type": child.attrib.get("type"),
                                 "size": child.attrib.get("size", "8"),
+                                "onset": str(direction_times[direction]),
                             }
                         )
                     elif local in ("segno", "coda"):
@@ -188,6 +212,8 @@ def summarize_semantics(root: ET.Element, ns: str, *, score_sha256: str) -> Sema
         dynamics=dynamics,
         pedals=pedals,
         note_review=note_review,
+        wedges=wedges,
+        wedge_issues=wedge_issues + [dict(m, issue="missing_stop") for m in active_wedges.values()],
         octave_shifts=octave_shifts,
         ornaments=ornaments,
         fermatas=fermatas,

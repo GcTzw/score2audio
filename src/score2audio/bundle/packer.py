@@ -98,8 +98,8 @@ _CODE_TO_ALLOWED_OPS: dict[str, list[AllowedPatchOp]] = {
     ],
     "TEMPO_MARK_REVIEW": ["set_tempo"],
     "TUPLET_SCOPE_REVIEW": ["set_tuplet_group", "set_note_duration", "replace_measure_voice"],
-    "OCTAVE_NO_STOP": ["set_octave_shift"],
-    "OCTAVE_NO_START": ["set_octave_shift"],
+    "OCTAVE_NO_STOP": ["set_octave_shift", "replace_octave_boundaries"],
+    "OCTAVE_NO_START": ["set_octave_shift", "replace_octave_boundaries"],
     "MERGED_MEASURE_CANDIDATE": ["set_note_duration", "set_time_signature"],
     "ENGINE_NOTE_DISAGREEMENT": [
         "set_note_pitch",
@@ -108,6 +108,7 @@ _CODE_TO_ALLOWED_OPS: dict[str, list[AllowedPatchOp]] = {
         "remove_note_or_rest",
         "replace_measure_voice",
         "set_key_signature",
+        "replace_octave_boundaries",
         "set_octave_shift",
     ],
     "MEASURE_DURATION_UNDERFILL": ["replace_measure_voice", "set_note_duration", "add_note_or_rest"],
@@ -126,6 +127,8 @@ _CODE_TO_ALLOWED_OPS: dict[str, list[AllowedPatchOp]] = {
     "REPEAT_ENDING_STRUCTURE": ["set_repeat_or_ending"],
     "UNPRINTED_DYNAMIC_OVERRIDE": ["set_dynamic", "remove_spurious_marks"],
     "AUDIO_SUSPECT_MEASURE": [
+        "restore_printed_notation",
+        "replace_octave_boundaries",
         "set_note_pitch",
         "set_note_duration",
         "add_note_or_rest",
@@ -139,6 +142,8 @@ _CODE_TO_ALLOWED_OPS: dict[str, list[AllowedPatchOp]] = {
         "set_pedal",
     ],
     "MANUAL_REVIEW_MEASURE": [
+        "restore_printed_notation",
+        "replace_octave_boundaries",
         "set_note_pitch",
         "set_note_duration",
         "add_note_or_rest",

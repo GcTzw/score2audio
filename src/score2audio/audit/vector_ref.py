@@ -53,7 +53,43 @@ def _require_pdfplumber():
     return pdfplumber
 
 
-def _extract_musescore_legacy(pdf, mode: str) -> list[list[int]]:
+def _tempo_marks(page, tops, barlines, sys_bases):
+    tempi = []
+    # Extract SMuFL metronome tempo marks (e.g., Leland / Bravura ♩ = 125)
+    for q in page.chars:
+        if q["text"] not in (SMUFL_QUARTER_METRONOME, "\U0001d15f", "\u2669"):
+            continue
+        cand_sys = [
+            s_i
+            for s_i, yt in enumerate(tops)
+            if 0 <= yt - q["top"] <= 65
+        ]
+        if not cand_sys:
+            continue
+        s_i = min(cand_sys, key=lambda idx_s: abs(tops[idx_s] - q["top"]))
+        nearby = sorted(
+            (
+                c
+                for c in page.chars
+                if abs(c["top"] - q["top"]) <= 12
+                and q["x1"] - 2.0 <= c["x0"] <= q["x1"] + 65.0
+                and c["text"].strip()
+            ),
+            key=lambda c: c["x0"],
+        )
+        joined_txt = "".join(c["text"].strip() for c in nearby)
+        m_bpm = re.match(r"=?(\d{2,3})", joined_txt)
+        if not m_bpm or "=" not in joined_txt[:4]:
+            continue
+        bpm = int(m_bpm.group(1))
+        xs = barlines[s_i]
+        bar = max(0, min(len(xs) - 2, bisect_right(xs, q["x0"]) - 1))
+        if 15 <= bpm <= 600:
+            tempi.append({"ordinal": sys_bases[s_i] + bar + 1, "quarterBpm": bpm})
+    return tempi
+
+
+def _extract_musescore_legacy(pdf, mode: str, tempi: list[dict] | None = None) -> list[list[int]]:
     pages: list[list[int]] = []
     for i, page in enumerate(pdf.pages, 1):
         treble = sorted(c["top"] for c in page.chars if c["text"] == SMUFL_TREBLE_CLEF and c["x0"] < page.width * 0.14)
@@ -68,6 +104,7 @@ def _extract_musescore_legacy(pdf, mode: str) -> list[list[int]]:
             xs[j].append(h["x0"])
         counts: list[int] = []
         ends: list[float] = []
+        barlines, sys_bases = [], []
         for j, (g, b) in enumerate(zip(treble, bass)):
             bars = sorted(
                 {
@@ -89,6 +126,8 @@ def _extract_musescore_legacy(pdf, mode: str) -> list[list[int]]:
                     merged.append(x)
             if len(merged) < 2 or merged[0] > page.width * 0.14 or merged[-1] < page.width * 0.85:
                 raise ValueError(f"第 {i} 頁第 {j + 1} 譜行小節線無法定位；未產生對照。")
+            barlines.append(merged)
+            sys_bases.append(sum(map(len, pages)) + len(counts))
             ends.append(merged[-1])
             bins = [sum(x - 0.01 <= h < y - 0.01 for h in xs[j]) for x, y in itertools.pairwise(merged)]
             if sum(bins) != len(xs[j]):
@@ -96,6 +135,8 @@ def _extract_musescore_legacy(pdf, mode: str) -> list[list[int]]:
             counts.extend(bins)
         if max(abs(x - statistics.median(ends)) for x in ends) > 10 or sum(counts) != len(heads):
             raise ValueError(f"第 {i} 頁排版或音頭數未通過檢查；未產生對照。")
+        if tempi is not None:
+            tempi.extend(_tempo_marks(page, [g - 30.17 for g in treble], barlines, sys_bases))
         pages.append(counts)
     return pages
 
@@ -184,37 +225,7 @@ def _extract_generic_smufl(pdf) -> tuple[list[list[int]], list[dict]]:
             page_counts.extend(bins)
         pages.append(page_counts)
 
-        # Extract SMuFL metronome tempo marks (e.g., Leland / Bravura ♩ = 125)
-        for q in page.chars:
-            if q["text"] not in (SMUFL_QUARTER_METRONOME, "\U0001d15f", "\u2669"):
-                continue
-            cand_sys = [
-                s_i
-                for s_i, (_, _, yt, _, _) in enumerate(systems)
-                if 0 <= yt - q["top"] <= 65
-            ]
-            if not cand_sys:
-                continue
-            s_i = min(cand_sys, key=lambda idx_s: abs(systems[idx_s][2] - q["top"]))
-            nearby = sorted(
-                (
-                    c
-                    for c in page.chars
-                    if abs(c["top"] - q["top"]) <= 12
-                    and q["x1"] - 2.0 <= c["x0"] <= q["x1"] + 65.0
-                    and c["text"].strip()
-                ),
-                key=lambda c: c["x0"],
-            )
-            joined_txt = "".join(c["text"].strip() for c in nearby)
-            m_bpm = re.match(r"=?(\d{2,3})", joined_txt)
-            if not m_bpm or "=" not in joined_txt[:4]:
-                continue
-            bpm = int(m_bpm.group(1))
-            xs = systems[s_i][4]
-            bar = max(0, min(len(xs) - 2, bisect_right(xs, q["x0"]) - 1))
-            if 15 <= bpm <= 600:
-                tempi.append({"ordinal": sys_bases[s_i] + bar + 1, "quarterBpm": bpm})
+        tempi.extend(_tempo_marks(page, [s[2] for s in systems], [s[4] for s in systems], sys_bases))
     return pages, tempi
 
 
@@ -302,14 +313,15 @@ def extract_vector_reference(pdf_path: Path) -> dict:
                 "tempoCandidates": [],
             }
         if creator.startswith("MuseScore Studio Version: 4.3."):
-            pages = _extract_musescore_legacy(pdf, "ms4")
+            tempi = []
+            pages = _extract_musescore_legacy(pdf, "ms4", tempi)
             return {
                 "schema": "score2audio-review-v2",
                 "sourceSha256": digest,
                 "layout": "MuseScore 4.3 (verified vector layout)",
-                "tempoCoverage": "not_supported",
+                "tempoCoverage": "explicit-quarter-equals-candidates-only",
                 "pages": pages,
-                "tempoCandidates": [],
+                "tempoCandidates": tempi,
             }
         # Try Doremi first if Doremi font appears; otherwise try generic SMuFL grand-staff layout.
         first_chars = pdf.pages[0].chars if pdf.pages else []

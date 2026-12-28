@@ -71,7 +71,7 @@ def _measure_event_groups(measure_el, ns: str, divisions: int, ordinal: int) -> 
     return groups
 
 
-def _measure_structure_snapshot(measure_el, ns: str) -> dict[str, list[dict[str, Any]]]:
+def _measure_structure_snapshot(measure_el, ns: str, divisions: int) -> dict[str, list[dict[str, Any]]]:
     """Capture canonical structural markings in a measure (barlines, repeats/endings, clefs, keys, times, tempos, 8va, dynamics, pedals)."""
     barlines: list[dict[str, Any]] = []
     for bl in measure_el.findall(ns + "barline"):
@@ -126,7 +126,10 @@ def _measure_structure_snapshot(measure_el, ns: str) -> dict[str, list[dict[str,
     octave_shifts: list[dict[str, Any]] = []
     dynamics: list[dict[str, Any]] = []
     pedals: list[dict[str, Any]] = []
-    for d in measure_el.findall(ns + "direction"):
+    direction_times = {}
+    extract_measure_events(measure_el, ns, divisions, direction_times=direction_times)
+    wedges = []
+    for d, onset in direction_times.items():
         staff = (d.findtext(ns + "staff") or "1").strip()
         snd = d.find(ns + "sound")
         if snd is not None and "tempo" in snd.attrib:
@@ -139,10 +142,14 @@ def _measure_structure_snapshot(measure_el, ns: str) -> dict[str, list[dict[str,
                         "per_minute": (metro.findtext(ns + "per-minute") or "").strip(),
                     }
                 )
+            for wedge in dt.findall(ns + "wedge"):
+                wedges.append(dict(staff=staff, onset=str(onset), type=wedge.get("type"),
+                                   number=wedge.get("number", "1")))
             for sh in dt.findall(ns + "octave-shift"):
                 octave_shifts.append(
                     {
                         "staff": staff,
+                        "onset": str(onset),
                         "number": (sh.attrib.get("number") or "1").strip(),
                         "type": (sh.attrib.get("type") or "").strip(),
                         "size": (sh.attrib.get("size") or "8").strip(),
@@ -157,10 +164,14 @@ def _measure_structure_snapshot(measure_el, ns: str) -> dict[str, list[dict[str,
 
     ornaments: list[dict[str, Any]] = []
     fermatas: list[dict[str, Any]] = []
-    for n_el in measure_el.findall(ns + "note"):
+    arpeggios = []
+    for idx, n_el in enumerate(measure_el.findall(ns + "note")):
         n_staff = (n_el.findtext(ns + "staff") or "1").strip()
         n_voice = (n_el.findtext(ns + "voice") or "1").strip()
         for nots in n_el.findall(ns + "notations"):
+            for arp in nots.findall(ns + "arpeggiate"):
+                arpeggios.append(dict(staff=n_staff, voice=n_voice, note_index=idx,
+                                      direction=arp.get("direction"), number=arp.get("number", "1")))
             for orn in nots.findall(ns + "ornaments"):
                 tags = sorted(ch.tag.split("}")[-1] for ch in orn)
                 if tags:
@@ -194,6 +205,8 @@ def _measure_structure_snapshot(measure_el, ns: str) -> dict[str, list[dict[str,
         "octave_shifts": octave_shifts,
         "dynamics": dynamics,
         "pedals": pedals,
+        "wedges": wedges,
+        "arpeggios": arpeggios,
         "ornaments": ornaments,
         "fermatas": fermatas,
     }
@@ -305,8 +318,8 @@ def diff_scores(
         a_groups = (
             _measure_event_groups(a_st.element, a_ns, a_st.divisions, ordinal) if a_st is not None else {}
         )
-        b_struct = _measure_structure_snapshot(b_st.element, b_ns) if b_st is not None else {}
-        a_struct = _measure_structure_snapshot(a_st.element, a_ns) if a_st is not None else {}
+        b_struct = _measure_structure_snapshot(b_st.element, b_ns, b_st.divisions) if b_st is not None else {}
+        a_struct = _measure_structure_snapshot(a_st.element, a_ns, a_st.divisions) if a_st is not None else {}
 
         structural_changes: list[dict[str, Any]] = []
         for kind in (
@@ -318,6 +331,8 @@ def diff_scores(
             "octave_shifts",
             "dynamics",
             "pedals",
+            "wedges",
+            "arpeggios",
             "ornaments",
             "fermatas",
         ):

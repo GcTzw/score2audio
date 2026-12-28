@@ -109,6 +109,8 @@ AllowedPatchOp = Literal[
     "set_key_signature",
     "set_time_signature",
     "set_clef",
+    "replace_octave_boundaries",
+    "restore_printed_notation",
     "set_octave_shift",
     "set_dynamic",
     "set_pedal",
@@ -300,6 +302,8 @@ class SemanticsSummary(BaseModel):
     repeats_and_endings: list[dict[str, Any]] = Field(default_factory=list)
     dynamics: list[dict[str, Any]] = Field(default_factory=list)
     pedals: list[dict[str, Any]] = Field(default_factory=list)
+    wedges: list[dict[str, Any]] = Field(default_factory=list)
+    wedge_issues: list[dict[str, Any]] = Field(default_factory=list)
     octave_shifts: list[dict[str, Any]] = Field(default_factory=list)
     ornaments: list[dict[str, Any]] = Field(default_factory=list)
     fermatas: list[dict[str, Any]] = Field(default_factory=list)

@@ -44,6 +44,13 @@ class Event(Record):
     release_early: Quarter | None = None
 
 
+class Arpeggio(Record):
+    onset: Quarter
+    pitches: list[Pitch] = Field(min_length=2, max_length=32)
+    direction: Literal["up", "down"]
+    max_spread: Quarter
+
+
 class Measure(Record):
     measure: int = Field(ge=1, le=5000)
     source_crop: str
@@ -53,6 +60,7 @@ class Measure(Record):
     length: Quarter | None = None
     review_status: Literal["pending", "independent", "human_confirmed"] = "pending"
     reviewer: Label | None = None
+    arpeggios: list[Arpeggio] = Field(default_factory=list, max_length=64)
     events: list[Event] = Field(default_factory=list, max_length=1024)
 
     def span(self) -> Fraction:
@@ -254,6 +262,7 @@ def build_timeline(reading: Reading, selected: set[int] | None = None, *, v2: bo
     """Expand explicitly authored playback order, merging ties before emitting attacks."""
     cursor = Fraction()
     notes, windows, spans = [], [], []
+    rolls = []
     ties = {}
     order = reading.playback_order
     last = max(i for i, n in enumerate(order) if not selected or n in selected)
@@ -265,6 +274,7 @@ def build_timeline(reading: Reading, selected: set[int] | None = None, *, v2: bo
             ties.clear()
             continue
         spans.append({"measure": n, "start": str(start), "end": str(cursor)})
+        first_note = len(notes)
         for event in sorted(row.events, key=lambda e: Fraction(e.onset)):
             if not event.pitch:
                 continue
@@ -287,6 +297,13 @@ def build_timeline(reading: Reading, selected: set[int] | None = None, *, v2: bo
                 if early is None or Fraction(early) >= Fraction(event.duration):
                     raise ValueError(f"第 {n} 小節需明訂小於末段時值的 release_early。")
                 windows.append([str(end - Fraction(early)), str(end), pitch, event.channel])
+        if row.arpeggios:
+            from score2audio.verify.midi_oracle import validate_arpeggios
+
+            groups = [dict(onset=str(start + Fraction(a.onset)), pitches=a.pitches,
+                           direction=a.direction, max_spread=a.max_spread) for a in row.arpeggios]
+            validate_arpeggios(groups, notes[first_note:], spans[-1:])
+            rolls.extend(groups)
         if any(end < cursor for end in ties.values()):
             raise ValueError(f"第 {n} 小節延音中斷。")
     if ties and last == len(order) - 1:
@@ -295,6 +312,8 @@ def build_timeline(reading: Reading, selected: set[int] | None = None, *, v2: bo
         raise ValueError("全曲沒有起音。")
     result = {"schema": "score2audio-playback-oracle-v2" if v2 else "score2audio-playback-oracle-v1",
               "noteOns": notes, "measureSpans": spans}
+    if rolls:
+        result["arpeggios"] = rolls
     if selected:
         return result
     if any(not 0 < bpm <= 600 or Fraction(q) >= cursor for q, bpm in reading.requireTempo):

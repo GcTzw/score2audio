@@ -179,6 +179,8 @@
             "set_key_signature",
             "set_time_signature",
             "set_clef",
+            "replace_octave_boundaries",
+            "restore_printed_notation",
             "set_octave_shift",
             "set_dynamic",
             "set_pedal",
