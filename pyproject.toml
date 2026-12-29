@@ -7,10 +7,10 @@ name = "score2audio"
 version = "2.0.0a1"
 description = "Local-first cross-platform sheet music PDF to MusicXML & verified audio pipeline with deterministic guardrails and reusable AI Agent Skills."
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 classifiers = [
-    "License :: OSI Approved :: GNU Affero General Public License v3 (AGPLv3)",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
