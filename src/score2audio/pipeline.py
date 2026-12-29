@@ -45,6 +45,7 @@ from score2audio.patch.engine import apply_patch_bytes
 from score2audio.ui.panel_builder import build_offline_panel
 from score2audio.verify.audio_compare import compare_audio_files, extract_suspect_candidate_ranges
 from score2audio.verify.midi_oracle import (
+    MeasureLocalizationUnavailable,
     diagnose_midi_anomalies,
     map_seconds_to_measures,
     read_midi,
@@ -875,6 +876,7 @@ def render_and_verify_job(
                 midi_path=str(midi_path.relative_to(ws.root)) if midi_path else None,
                 audio_check=audio_check,
                 midi_check=midi_check,
+                midi_error=midi_error,
                 expression_source_issues=expr_issues,
                 error="MIDI 播放事件或來源表情規則未通過獨立標準（oracle）。",
             )
@@ -909,10 +911,25 @@ def render_and_verify_job(
     if reference_audio is not None:
         try:
             audio_comp = compare_audio_files(reference_audio, final_audio, ffmpeg=ffmpeg_resolved or "ffmpeg")
+            ranges = extract_suspect_candidate_ranges(audio_comp)
+            localization = {
+                "status": "no_suspect_ranges",
+                "candidate_ranges_sec": [list(r) for r in ranges],
+            }
+            if ranges:
+                if midi_data is None:
+                    localization.update(status="unavailable", reason="MIDI 證據缺失；僅提供音訊時間。")
+                else:
+                    try:
+                        suspect_measures = map_seconds_to_measures(score_path, midi_data, ranges)
+                        if suspect_measures:
+                            localization["status"] = "approximate_written_order"
+                        else:
+                            localization.update(status="unavailable", reason="可疑時間未落在已知小節範圍；僅提供音訊時間。")
+                    except MeasureLocalizationUnavailable as exc:
+                        localization.update(status="unavailable", reason=str(exc))
+            audio_comp["candidate_measure_localization"] = localization
             write_json_atomic(run_dir / "audio-compare-a2.json", audio_comp)
-            if midi_data is not None:
-                ranges = extract_suspect_candidate_ranges(audio_comp)
-                suspect_measures = map_seconds_to_measures(score_path, midi_data, ranges)
         except (Score2AudioError, ValueError, OSError) as exc:
             audio_comp = {"status": "not_compared", "reason": str(exc)}
 
@@ -934,6 +951,7 @@ def render_and_verify_job(
         midi_path=str(midi_path.relative_to(ws.root)) if midi_path else None,
         audio_check=audio_check,
         midi_check=midi_check,
+        midi_error=midi_error,
         expression_source_issues=expr_issues,
         audio_comparison=audio_comp,
         suspect_measures_from_audio=suspect_measures,

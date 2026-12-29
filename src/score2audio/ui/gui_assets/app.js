@@ -386,14 +386,7 @@
       }
 
       const audioMeta = document.getElementById("audioMeta");
-      audioMeta.replaceChildren();
-      audioMeta.appendChild(el("span", "badge ok", v.status));
-      if (v.audio_check) {
-        audioMeta.appendChild(
-          el("span", "", `長度 ${v.audio_check.seconds}s · 峰值 ${v.audio_check.peakDb} dB（FFmpeg 驗證通過）`)
-        );
-      }
-      audioMeta.appendChild(el("span", "muted", v.review_note || ""));
+      renderPlaybackEvidence(audioMeta, v);
       audioStage.classList.remove("hidden");
       renderBox.classList.add("hidden");
     } else if (v && v.error) {
@@ -407,6 +400,42 @@
     }
 
     renderA2Comparison(detail);
+  }
+
+  function renderPlaybackEvidence(box, v) {
+    box.replaceChildren();
+    const failed = v.status === "playback_mismatch" || v.exit_code !== 0;
+    const failures = v.midi_check?.failures || [];
+    const level = v.evidence_level || v.status;
+    const labels = {
+      verified_oracle: "獨立 MIDI 驗收通過",
+      human_verified: "人工確認來源＋獨立 MIDI 驗收通過",
+      structure_verified: "結構檢核通過（非獨立驗收）",
+      cross_checked: "跨辨識結構檢核（非獨立驗收）",
+      preview_ready: "僅試聽，尚未獨立驗收",
+    };
+    const unavailable = Boolean(v.midi_error) || !v.midi_check || !v.midi_path;
+    const trusted = !failed && !unavailable && !failures.length &&
+      (level === "verified_oracle" || level === "human_verified");
+    const caption = failed ? "驗收未通過，保留診斷試聽" :
+      unavailable || failures.length ? labels.preview_ready : labels[level] || labels.preview_ready;
+    box.appendChild(el("span", "badge " + (failed ? "blocker" : trusted ? "ok" : "warning"), caption));
+    if (v.audio_check) {
+      box.appendChild(el("span", "", `長度 ${v.audio_check.seconds}s · 峰值 ${v.audio_check.peakDb} dB（FFmpeg 聲音檢查）`));
+    }
+    if (v.error) box.appendChild(el("p", "muted", v.error));
+    if (v.midi_error) {
+      box.appendChild(el("p", "muted", `MIDI 證據不可用：${v.midi_error}`));
+    } else if (!v.midi_check || !v.midi_path) {
+      box.appendChild(el("p", "muted", "尚無可解析的 MIDI 播放證據。"));
+    }
+    if (failures.length) {
+      box.appendChild(el("p", "muted", `MIDI 檢核失敗項目：${failures.length}`));
+      for (const failure of failures.slice(0, 3)) {
+        box.appendChild(el("p", "muted", `${failure.kind || "MIDI"}：${failure.detail || "請檢視驗收報告。"}`));
+      }
+    }
+    box.appendChild(el("span", "muted", v.review_note || ""));
   }
 
   function renderWatchStatus(detail) {
@@ -501,7 +530,12 @@
       return;
     }
 
-    const reviewReq = Boolean(comp.alignment_review_required);
+    // Never promote unscoped aligned metrics to whole-track similarity.
+    const whole = comp.similarity_scope === "whole_track_diagnostic" &&
+      !comp.alignment_review_required ? comp.whole_track_similarity : null;
+    const matched = comp.similarity_scope === "matched_sections_only" ?
+      comp.alignment_coverage?.matched_only_metrics : null;
+    const reviewReq = !whole;
     head.appendChild(
       el("span", "badge " + (reviewReq ? "warning" : "ok"), reviewReq ? "建議人工複檢" : "聲學對齊良好")
     );
@@ -510,11 +544,17 @@
     const fmtPct = (x) => (typeof x === "number" ? `${(x * 100).toFixed(1)}%` : "-");
     const fmtSec = (x) => (typeof x === "number" ? `${x.toFixed(2)}s` : "-");
     const strip = el("div", "metric-strip");
+    const metrics = whole || matched;
+    const scopeLabel = whole ? "全曲診斷" : matched ? "僅匹配片段" : "不可評估";
+    box.appendChild(el("p", "muted", whole
+      ? "全曲特徵相似度僅供診斷，並非逐音正確率。"
+      : "全曲相似度不可評估；若有分數，僅代表匹配片段，不能用來判定全曲正確率。"));
     const pairs = [
-      ["和聲相似度（Chroma）", fmtPct(comp.aligned_chroma_similarity)],
-      ["音域音高相似度", fmtPct(comp.aligned_pitch_energy_similarity)],
-      ["有效重疊比例", fmtPct(comp.active_overlap_fraction)],
-      ["時間誤差 P95", fmtSec(comp.timing_offset_abs_p95_sec)],
+      [`和聲相似度（${scopeLabel}）`, fmtPct(metrics?.chroma_similarity)],
+      [`音域音高相似度（${scopeLabel}）`, fmtPct(metrics?.pitch_energy_similarity)],
+      ["參考檔有效覆蓋", fmtPct(comp.alignment_coverage?.reference?.supported_active_fraction)],
+      ["候選檔有效覆蓋", fmtPct(comp.alignment_coverage?.candidate?.supported_active_fraction)],
+      ["時間誤差 P95（診斷）", fmtSec(comp.timing_offset_abs_p95_sec)],
     ];
     for (const [label, val] of pairs) {
       const m = el("div", "metric-box");
@@ -526,8 +566,14 @@
 
     const suspects = Array.isArray(v.suspect_measures_from_audio) ? v.suspect_measures_from_audio : [];
     const chipRow = el("div", "measure-chips");
-    if (suspects.length) {
-      chipRow.appendChild(el("span", "muted", "A2 反推可疑小節："));
+    const localization = comp.candidate_measure_localization;
+    if (localization && localization.status === "unavailable") {
+      chipRow.appendChild(el("span", "muted", localization.reason || "無法可靠定位小節。"));
+      for (const range of localization.candidate_ranges_sec || []) {
+        chipRow.appendChild(el("span", "measure-chip", `${fmtSec(range[0])}–${fmtSec(range[1])}`));
+      }
+    } else if (localization && localization.status === "approximate_written_order" && suspects.length) {
+      chipRow.appendChild(el("span", "muted", "A2 直行時間估算的可疑小節："));
       for (const mNum of suspects) {
         chipRow.appendChild(el("span", "measure-chip", `第 ${mNum} 小節`));
       }
@@ -535,8 +581,10 @@
       btnRepack.type = "button";
       btnRepack.addEventListener("click", () => handlePack(suspects, "audio_a2"));
       chipRow.appendChild(btnRepack);
+    } else if (localization && localization.status === "no_suspect_ranges") {
+      chipRow.appendChild(el("span", "muted", "未偵測到明顯的音域偏移或覆蓋缺口時間。"));
     } else {
-      chipRow.appendChild(el("span", "muted", "未偵測到明顯的音域偏移或覆蓋缺口小節。"));
+      chipRow.appendChild(el("span", "muted", "舊版報告未確認小節定位，請重新執行 A2 比對。"));
     }
     box.appendChild(chipRow);
 
@@ -828,11 +876,15 @@
       await loadJobs();
       renderJobDetail(detail);
       if (detail.verification && detail.verification.exit_code === 0) {
-        showToast(
-          refAudioUploadId
-            ? "音檔渲染與 A2 參考音訊比對完成！"
-            : "音檔渲染與驗證完成，可立即試聽！"
-        );
+        const v = detail.verification;
+        const independent = v.status === "verified_oracle" && !v.midi_error &&
+          v.midi_path && v.midi_check && !(v.midi_check.failures || []).length;
+        if (refAudioUploadId && v.audio_comparison?.status !== "compared_not_certified") {
+          showToast("音檔已產出，但參考音訊比對未完成，請查看報告。", true);
+        } else {
+          showToast(independent ? "獨立 MIDI 驗收通過，可立即試聽！" :
+            "音檔已產出，請查看證據層級及診斷後試聽。");
+        }
       } else {
         showToast("渲染未通過嚴格把關，請查看下方說明。", true);
       }
