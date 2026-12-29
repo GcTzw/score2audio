@@ -377,6 +377,8 @@ class VerificationReport(BaseModel):
     midi_path: str | None = None
     audio_check: dict[str, Any] | None = None
     midi_check: dict[str, Any] | None = None
+    # Explicit explanation when an attempted MIDI export or parse was unavailable.
+    midi_error: str | None = None
     expression_source_issues: list[dict[str, Any]] = Field(default_factory=list)
     audio_comparison: dict[str, Any] | None = None
     suspect_measures_from_audio: list[int] = Field(default_factory=list)

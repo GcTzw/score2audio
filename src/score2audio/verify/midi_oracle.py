@@ -396,6 +396,10 @@ def source_expression_issues(score_path: Path, expected: dict | None) -> list[di
     return failures
 
 
+class MeasureLocalizationUnavailable(ValueError):
+    """A2 comparison is valid, but its candidate timestamps cannot safely locate bars."""
+
+
 def map_seconds_to_measures(
     score_path: Path,
     midi_data: dict,
@@ -405,6 +409,21 @@ def map_seconds_to_measures(
     if not time_ranges:
         return []
     root, ns, _ = read_score_file(score_path)
+    # Written measure order is not the playback timeline whenever repeats,
+    # alternate endings, or MusicXML jump commands can alter traversal. Until
+    # renderer-confirmed unfolded order is available, keep timestamps only.
+    if any(e.tag in {ns + "repeat", ns + "ending", ns + "measure-repeat"}
+           for e in root.iter()):
+        raise MeasureLocalizationUnavailable(
+            "樂譜含反覆或房號，尚未取得經播放器確認的展開順序；僅提供音訊時間。"
+        )
+    jump_attributes = {"dacapo", "dalsegno", "tocoda", "fine", "segno", "coda", "forward-repeat"}
+    if any(e.tag in {ns + "segno", ns + "coda"} or
+           (e.tag == ns + "sound" and jump_attributes.intersection(e.attrib))
+           for e in root.iter()):
+        raise MeasureLocalizationUnavailable(
+            "樂譜含跳段記號，尚未取得經播放器確認的展開順序；僅提供音訊時間。"
+        )
     states = iter_measure_states(root, ns)
     q = midi_data["ticksPerQuarter"]
     tempos = sorted(midi_data.get("tempos") or [(0, 120.0)], key=lambda x: x[0])
