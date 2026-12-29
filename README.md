@@ -377,3 +377,18 @@ python -m unittest discover -s tests -v
 # macOS / Linux
 PYTHONPATH=src:. python3 -m unittest discover -s tests -v
 ```
+
+---
+
+## 授權與第三方工具（License & Third-Party Tools）
+
+- **本專案授權**：Score2Audio 採用 [**GNU Affero General Public License v3.0 (AGPL-3.0)**](LICENSE) 釋出。任何人可自由使用、修改與散佈，但若修改並散佈或透過網路提供服務（SaaS），須依 AGPL-3.0 條款公開對應原始碼。
+- **核心與常用選用 Python 套件**（皆為寬鬆授權）：`click`（BSD-3-Clause）、`pydantic`（MIT）、`Pillow`（MIT-CMU）、`pdfplumber`（MIT）、`pypdfium2`（Apache-2.0 / BSD-3-Clause）、`numpy`（BSD-3-Clause）、`scipy`（BSD-3-Clause）、`mcp`（MIT）。
+- **外部獨立工具與選用 OMR 引擎**（未內嵌於本倉庫，由使用者自行安裝，各自適用原授權）：
+  - `Audiveris`：AGPL-3.0
+  - `MuseScore 4`：GPL-3.0
+  - `FFmpeg`：LGPL-2.1+ 或 GPL-2.0+ / GPL-3.0（視發行版本而定）
+  - `homr`（`[alt-omr-homr]`）：AGPL-3.0（程式碼附閉源 App 附加許可；訓練碼為 AGPL-3.0，模型權重為 CC BY-SA 4.0）
+  - `oemer`（`[alt-omr-oemer]`）：MIT（程式碼；預訓練權重之商用授權請另行確認上游說明）
+- **著作權提醒**：軟體授權不包含您輸入之樂譜 PDF 或其衍生作品的著作權；使用前請確認相關樂譜之合法授權。
+
