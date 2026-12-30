@@ -495,6 +495,61 @@ def _octave_anchors(st, ns, staff):
     return anchors
 
 
+def _direction_offset_quarters(direction: ET.Element, ns: str, div: int) -> Fraction:
+    raw = direction.findtext(ns + "offset")
+    if raw is None or not raw.strip():
+        return Fraction(0)
+    try:
+        return Fraction(raw.strip()) / max(1, div)
+    except (ValueError, ZeroDivisionError):
+        return Fraction(0)
+
+
+def _set_direction_offset(direction: ET.Element, ns: str, ticks: int) -> None:
+    """Set or remove <offset> in MusicXML DTD order (after direction-type, before footnote/level/voice/staff/sound)."""
+    existing = direction.find(ns + "offset")
+    if ticks == 0:
+        if existing is not None:
+            direction.remove(existing)
+        return
+    if existing is not None:
+        existing.text = str(ticks)
+        return
+    off_el = ET.Element(ns + "offset")
+    off_el.text = str(ticks)
+    insert_idx = 0
+    for idx, child in enumerate(list(direction)):
+        _, local = split_ns(child.tag)
+        if local == "direction-type":
+            insert_idx = idx + 1
+    direction.insert(insert_idx, off_el)
+
+
+def _measure_direction_anchors(st, ns: str, staff: str | None) -> dict[Fraction, int]:
+    """Map exact XML cursor times (note onsets and event ends) to child indices in bar."""
+    bar = st.element
+    events, _ = extract_measure_events(bar, ns, st.divisions)
+    positions = {el: i for i, el in enumerate(bar)}
+    onset_anchors: dict[Fraction, int] = {}
+    end_anchors: dict[Fraction, int] = {}
+    for event in events:
+        if event.grace:
+            continue
+        if staff is not None and event.staff != staff:
+            continue
+        pos = positions[event.element]
+        if not event.chord:
+            onset_anchors.setdefault(event.onset, pos)
+        end = event.onset + event.duration
+        # Updating on chord notes as well ensures end_anchors points right after the last chord tone
+        end_anchors[end] = pos + 1
+    anchors = dict(end_anchors)
+    anchors.update(onset_anchors)
+    if st.expected_quarters in end_anchors:
+        anchors[st.expected_quarters] = end_anchors[st.expected_quarters]
+    return anchors
+
+
 def _replace_octave_boundaries(st, ns, op):
     """Place directions at actual XML cursor positions, including before a backup."""
     bar = st.element
@@ -744,9 +799,15 @@ def _apply_single_op(
         existing_events, effective_div = extract_measure_events(
             bar, ns, st.divisions, ordinal=m_ord, direction_times=direction_times
         )
-        anchored = {d: t for d, t in direction_times.items()
-                    if d.find(f"{ns}direction-type/{ns}octave-shift") is not None
-                    and d.find(ns + "offset") is None}
+        anchored: dict[ET.Element, tuple[Fraction, Fraction, bool]] = {}
+        for d, eff_t in direction_times.items():
+            is_oct = (
+                d.find(f"{ns}direction-type/{ns}octave-shift") is not None
+                and d.find(ns + "offset") is None
+            )
+            base_t = eff_t - _direction_offset_quarters(d, ns, effective_div)
+            if is_oct or base_t > 0:
+                anchored[d] = (base_t, eff_t, is_oct)
         before = op.before or {}
         existing_target_notes = [e for e in existing_events if e.voice == target_voice and not e.grace]
         if "note_count" in before and len(existing_target_notes) != int(before["note_count"]):
@@ -1046,11 +1107,31 @@ def _apply_single_op(
 
         rebuilt.extend(trailing)
         bar[:] = rebuilt
-        for direction, onset in reversed(list(anchored.items())):
-            staff = direction.findtext(ns + "staff") or "1"
-            pos = _octave_anchors(st, ns, staff).get(onset)
+        for direction, (base_t, eff_t, is_oct) in reversed(list(anchored.items())):
+            staff = (direction.findtext(ns + "staff") or "1").strip()
+            if is_oct:
+                pos = _octave_anchors(st, ns, staff).get(base_t)
+                if pos is None:
+                    raise ValueError("重建聲部後找不到原八度線拍位，請先移除並於重建後還原。")
+                bar.insert(pos, direction)
+                continue
+            staff_anchors = _measure_direction_anchors(st, ns, staff)
+            pos = staff_anchors.get(base_t)
             if pos is None:
-                raise ValueError("重建聲部後找不到原八度線拍位，請先移除並於重建後還原。")
+                any_anchors = _measure_direction_anchors(st, ns, None)
+                pos = any_anchors.get(base_t)
+                if pos is None:
+                    candidates = [(t, p) for t, p in staff_anchors.items() if t <= base_t]
+                    if not candidates:
+                        candidates = [(t, p) for t, p in any_anchors.items() if t <= base_t]
+                    if candidates:
+                        anchor_t, pos = max(candidates, key=lambda item: item[0])
+                    else:
+                        anchor_t = Fraction(0)
+                        pos = len(leading)
+                    delta_ticks = (eff_t - anchor_t) * effective_div
+                    if delta_ticks.denominator == 1:
+                        _set_direction_offset(direction, ns, delta_ticks.numerator)
             bar.insert(pos, direction)
         touched_rhythm.add(m_ord)
         return touched_rhythm
@@ -1186,7 +1267,13 @@ def _apply_single_op(
         ET.SubElement(dt, ns + "pedal", {"type": ptype, "line": "yes"})
         ET.SubElement(direction, ns + "staff").text = str(op.target.staff or "2")
         if ptype == "stop":
-            bar.append(direction)
+            insert_idx = len(bar)
+            for idx, child in enumerate(list(bar)):
+                _, local = split_ns(child.tag)
+                if local == "barline" and (child.attrib.get("location") or "right") != "left":
+                    insert_idx = idx
+                    break
+            bar.insert(insert_idx, direction)
         else:
             bar.insert(0, direction)
         return touched_rhythm
