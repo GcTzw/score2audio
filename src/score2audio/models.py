@@ -226,7 +226,7 @@ class ScorePatchV1(BaseModel):
     job_id: str | None = Field(default=None, max_length=128, pattern=_SAFE_ID_PATTERN)
     author: PatchAuthor = Field(default_factory=PatchAuthor)
     bindings: PatchBindings
-    operations: list[PatchOperation] = Field(default_factory=list, max_length=128)
+    operations: list[PatchOperation] = Field(default_factory=list, max_length=512)
     questions_for_human: list[HumanQuestion] = Field(default_factory=list, max_length=64)
 
     @field_validator("operations")

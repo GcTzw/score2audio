@@ -110,6 +110,94 @@ def _parse_explicit_beams(spec: dict[str, Any], ev_idx: int) -> list[str] | None
     return tokens
 
 
+def _is_dyadic_fraction(value: Fraction) -> bool:
+    return value.denominator > 0 and (value.denominator & (value.denominator - 1)) == 0
+
+
+def _infer_written_type_and_dots(written_dur: Fraction) -> tuple[str | None, int]:
+    if written_dur in VALID_NOTE_TYPES:
+        return VALID_NOTE_TYPES[written_dur], 0
+    if written_dur in DOTTED_NOTE_TYPES:
+        return DOTTED_NOTE_TYPES[written_dur]
+    return None, 0
+
+
+def _resolve_tuplet_metadata_for_voice(parsed_events: list[dict[str, Any]]) -> None:
+    """Resolve explicit and inferred 3:2 tuplet ratios, note types, and start/stop brackets."""
+    # 1. Explicit time-modification on events: infer written <type>/<dot> from dur * actual / normal
+    for meta in parsed_events:
+        if meta["actual_notes"] is not None and meta["normal_notes"] is not None:
+            if not meta["explicit_type"]:
+                written = meta["dur"] * Fraction(meta["actual_notes"], meta["normal_notes"])
+                nt, dt = _infer_written_type_and_dots(written)
+                if nt is not None:
+                    meta["note_type"] = nt
+                    if not meta["explicit_dots"]:
+                        meta["dots"] = dt
+
+    # 2. Auto-infer closed 3:2 triplet runs (e.g. three 1/6-quarter 16th triplets or 1/3+1/6)
+    idx = 0
+    n = len(parsed_events)
+    while idx < n:
+        ev = parsed_events[idx]
+        if ev["actual_notes"] is not None or _is_dyadic_fraction(ev["dur"]):
+            idx += 1
+            continue
+        written_3_2 = ev["dur"] * Fraction(3, 2)
+        nt_3_2, _ = _infer_written_type_and_dots(written_3_2)
+        if nt_3_2 is None or not _is_dyadic_fraction(ev["onset"]):
+            idx += 1
+            continue
+
+        group = [idx]
+        g_start = ev["onset"]
+        g_end = ev["onset"] + ev["dur"]
+        j = idx + 1
+        closed = False
+        while j < n:
+            nxt = parsed_events[j]
+            if nxt["actual_notes"] is not None or nxt["onset"] != g_end:
+                break
+            nxt_written = nxt["dur"] * Fraction(3, 2)
+            nxt_nt, _ = _infer_written_type_and_dots(nxt_written)
+            if nxt_nt is None:
+                break
+            group.append(j)
+            g_end = nxt["onset"] + nxt["dur"]
+            j += 1
+            if len(group) >= 2 and _is_dyadic_fraction(g_end) and _is_dyadic_fraction(g_end - g_start):
+                closed = True
+                break
+
+        if closed:
+            for pos, gi in enumerate(group):
+                m = parsed_events[gi]
+                m["actual_notes"] = 3
+                m["normal_notes"] = 2
+                if not m["tuplet_type"]:
+                    if pos == 0:
+                        m["tuplet_type"] = "start"
+                    elif pos == len(group) - 1:
+                        m["tuplet_type"] = "stop"
+                if not m["explicit_type"]:
+                    nt, dt = _infer_written_type_and_dots(m["dur"] * Fraction(3, 2))
+                    if nt is not None:
+                        m["note_type"] = nt
+                        if not m["explicit_dots"]:
+                            m["dots"] = dt
+            idx = j
+        else:
+            idx += 1
+
+    # 3. Fail closed if any non-dyadic duration still lacks time-modification
+    for ev_idx, meta in enumerate(parsed_events):
+        if not _is_dyadic_fraction(meta["dur"]) and meta["actual_notes"] is None:
+            raise ValueError(
+                f"after.events[{ev_idx}] 非二進位時值 {meta['dur']} 缺少連音比例（time-modification）；"
+                "請補齊閉合的連音群組或在事件中明確指定 actual_notes 與 normal_notes。"
+            )
+
+
 def _compute_auto_beams(
     events_meta: list[dict[str, Any]],
     *,
@@ -662,8 +750,15 @@ def _apply_single_op(
         before = op.before or {}
         existing_target_notes = [e for e in existing_events if e.voice == target_voice and not e.grace]
         if "note_count" in before and len(existing_target_notes) != int(before["note_count"]):
+            staff_counts: dict[str, int] = {}
+            for _ev in existing_target_notes:
+                staff_counts[_ev.staff] = staff_counts.get(_ev.staff, 0) + 1
+            cross_hint = ""
+            if len(staff_counts) > 1:
+                breakdown = "、".join(f"譜表 {s} 有 {c} 個" for s, c in sorted(staff_counts.items()))
+                cross_hint = f"（跨譜表分佈：{breakdown}）"
             raise ValueError(
-                f"before.note_count 不符：聲線 {target_voice} 實際有 {len(existing_target_notes)} 個音符／休止符，"
+                f"before.note_count 不符：聲線 {target_voice} 實際有 {len(existing_target_notes)} 個音符／休止符{cross_hint}，"
                 f"補丁預期 {before['note_count']}。"
             )
         if "event_count" in before:
@@ -682,7 +777,7 @@ def _apply_single_op(
                     f"補丁預期 {before['total_quarters']}。"
                 )
 
-        # Build new event groups for target_voice: first parse metadata so auto-beaming can see the whole voice
+        # Build new event groups for target_voice: first parse metadata so tuplet inference & auto-beaming see the whole voice
         auto_beam = bool(after.get("auto_beam", True))
         parsed_events: list[dict[str, Any]] = []
         prev_end = Fraction(0)
@@ -714,17 +809,33 @@ def _apply_single_op(
             ev_staff = str(spec.get("staff") or target_staff).strip()
             is_rest = bool(spec.get("rest", False))
 
+            # Optional explicit tuplet ratio / bracket on event
+            raw_actual = spec.get("actual_notes")
+            raw_normal = spec.get("normal_notes")
+            if (raw_actual is None) != (raw_normal is None):
+                raise ValueError(f"after.events[{ev_idx}] 須同時提供 actual_notes 與 normal_notes。")
+            actual_notes: int | None = None
+            normal_notes: int | None = None
+            if raw_actual is not None and raw_normal is not None:
+                actual_notes = int(raw_actual)
+                normal_notes = int(raw_normal)
+                if not (2 <= actual_notes <= 16 and 1 <= normal_notes <= 16):
+                    raise ValueError(
+                        f"after.events[{ev_idx}] 連音比例超出範圍：{actual_notes}:{normal_notes}。"
+                    )
+            raw_tuplet = spec.get("tuplet_type", spec.get("tuplet"))
+            tuplet_type = str(raw_tuplet or "").strip().lower()
+            if tuplet_type and tuplet_type not in ("start", "stop"):
+                raise ValueError(f"after.events[{ev_idx}] 無效的 tuplet_type：{tuplet_type}（須為 start 或 stop）。")
+
             # Infer note type and dots cleanly
-            inferred_type: str | None = None
-            inferred_dots = 0
-            if dur_q in VALID_NOTE_TYPES:
-                inferred_type = VALID_NOTE_TYPES[dur_q]
-            elif dur_q in DOTTED_NOTE_TYPES:
-                inferred_type, inferred_dots = DOTTED_NOTE_TYPES[dur_q]
-            note_type = str(spec["type"]).strip() if "type" in spec and spec["type"] is not None else inferred_type
+            inferred_type, inferred_dots = _infer_written_type_and_dots(dur_q)
+            explicit_type = "type" in spec and spec["type"] is not None
+            explicit_dots = "dots" in spec and spec["dots"] is not None
+            note_type = str(spec["type"]).strip() if explicit_type else inferred_type
             if note_type is not None and note_type not in VALID_MUSICXML_NOTE_TYPES:
                 raise ValueError(f"不支援的音符時值類型：{note_type}")
-            dots = int(spec.get("dots", inferred_dots if "type" not in spec else 0))
+            dots = int(spec["dots"]) if explicit_dots else (0 if explicit_type else inferred_dots)
             if not 0 <= dots <= 2:
                 raise ValueError(f"dots 須介於 0 與 2：{dots}")
             tie_spec = str(spec.get("tie") or "").strip().lower()
@@ -766,6 +877,11 @@ def _apply_single_op(
                     "is_rest": is_rest,
                     "note_type": note_type,
                     "dots": dots,
+                    "explicit_type": explicit_type,
+                    "explicit_dots": explicit_dots,
+                    "actual_notes": actual_notes,
+                    "normal_notes": normal_notes,
+                    "tuplet_type": tuplet_type,
                     "tie": tie_spec,
                     "pitch_ties": pitch_ties,
                     "staccato": staccato,
@@ -776,6 +892,8 @@ def _apply_single_op(
                 }
             )
             prev_end = onset_q + dur_q
+
+        _resolve_tuplet_metadata_for_voice(parsed_events)
 
         auto_beams = (
             _compute_auto_beams(parsed_events, beats=st.beats, beat_type=st.beat_type)
@@ -799,7 +917,14 @@ def _apply_single_op(
                     ET.SubElement(n_el, ns + "type").text = meta["note_type"]
                 for _ in range(meta["dots"]):
                     ET.SubElement(n_el, ns + "dot")
+                if meta["actual_notes"] is not None and meta["normal_notes"] is not None:
+                    tm_el = ET.SubElement(n_el, ns + "time-modification")
+                    ET.SubElement(tm_el, ns + "actual-notes").text = str(meta["actual_notes"])
+                    ET.SubElement(tm_el, ns + "normal-notes").text = str(meta["normal_notes"])
                 ET.SubElement(n_el, ns + "staff").text = meta["staff"]
+                if meta["tuplet_type"]:
+                    nots = ET.SubElement(n_el, ns + "notations")
+                    ET.SubElement(nots, ns + "tuplet", {"type": meta["tuplet_type"]})
                 group_elems.append(n_el)
             else:
                 staccato = meta["staccato"]
@@ -826,6 +951,10 @@ def _apply_single_op(
                         ET.SubElement(n_el, ns + "type").text = meta["note_type"]
                     for _ in range(meta["dots"]):
                         ET.SubElement(n_el, ns + "dot")
+                    if meta["actual_notes"] is not None and meta["normal_notes"] is not None:
+                        tm_el = ET.SubElement(n_el, ns + "time-modification")
+                        ET.SubElement(tm_el, ns + "actual-notes").text = str(meta["actual_notes"])
+                        ET.SubElement(tm_el, ns + "normal-notes").text = str(meta["normal_notes"])
                     if meta["stem"]:
                         ET.SubElement(n_el, ns + "stem").text = meta["stem"]
                     ET.SubElement(n_el, ns + "staff").text = meta["staff"]
@@ -833,12 +962,15 @@ def _apply_single_op(
                         for b_lvl, b_val in enumerate(ev_beams, 1):
                             b_el = ET.SubElement(n_el, ns + "beam", {"number": str(b_lvl)})
                             b_el.text = b_val
-                    if tie_spec or (staccato and p_idx == 0):
+                    has_tuplet_mark = bool(meta["tuplet_type"]) and p_idx == 0
+                    if tie_spec or has_tuplet_mark or (staccato and p_idx == 0):
                         nots = ET.SubElement(n_el, ns + "notations")
                         if tie_spec in ("stop", "both"):
                             ET.SubElement(nots, ns + "tied", {"type": "stop"})
                         if tie_spec in ("start", "both"):
                             ET.SubElement(nots, ns + "tied", {"type": "start"})
+                        if has_tuplet_mark:
+                            ET.SubElement(nots, ns + "tuplet", {"type": meta["tuplet_type"]})
                         if staccato and p_idx == 0:
                             arts = ET.SubElement(nots, ns + "articulations")
                             ET.SubElement(arts, ns + "staccato")
@@ -1309,7 +1441,9 @@ def apply_patch_bytes(
     *,
     pdf_path: Path | None = None,
     reference_path: Path | None = None,
+    require_reference_binding: bool = False,
     audit_report_sha256: str | None = None,
+    accepted_base_sha256s: set[str] | None = None,
     min_confidence: float = 0.85,
     require_human: bool = False,
     enforce_duration_conservation: bool = True,
@@ -1346,14 +1480,18 @@ def apply_patch_bytes(
     errors: list[str] = []
 
     # 1. Verify cryptographic bindings
-    if patch.bindings.base_musicxml_sha256.lower() != base_sha.lower():
+    allowed_bases = {base_sha.lower()} | {s.lower() for s in (accepted_base_sha256s or set())}
+    if patch.bindings.base_musicxml_sha256.lower() not in allowed_bases:
         errors.append("base_musicxml_sha256 與目前 MusicXML 不符（補丁屬於舊版本）。")
     if patch.bindings.pdf_sha256 and pdf_path is not None:
         if patch.bindings.pdf_sha256.lower() != sha256_file(pdf_path).lower():
             errors.append("pdf_sha256 與原始 PDF 不符。")
-    if patch.bindings.reference_sha256 and reference_path is not None:
-        if patch.bindings.reference_sha256.lower() != sha256_file(reference_path).lower():
-            errors.append("reference_sha256 與向量對照檔不符。")
+    if reference_path is not None:
+        if patch.bindings.reference_sha256:
+            if patch.bindings.reference_sha256.lower() != sha256_file(reference_path).lower():
+                errors.append("reference_sha256 與指定的對照／盲讀檔不符（可能使用了舊版讀譜）。")
+        elif require_reference_binding:
+            errors.append("已指定 --reference 對照檔，但補丁缺少 bindings.reference_sha256 雜湊綁定。")
     if patch.bindings.audit_report_sha256 and audit_report_sha256 is not None:
         if patch.bindings.audit_report_sha256.lower() != audit_report_sha256.lower():
             errors.append("audit_report_sha256 與最新稽核報告不符。")
@@ -1382,6 +1520,29 @@ def apply_patch_bytes(
             patch_sha256=patch_sha,
             base_musicxml_sha256=base_sha,
             deferred_operation_ids=[o.id for o in deferred],
+            questions_for_human=patch.questions_for_human,
+        )
+
+    # 2b. Guard against duplicate replace_measure_voice targeting the same (measure, voice)
+    seen_voice_replaces: dict[tuple[int, str], str] = {}
+    for op in to_apply:
+        if op.op == "replace_measure_voice":
+            v_key = (op.target.measure, str(op.target.voice or "1").strip())
+            if v_key in seen_voice_replaces:
+                prev_id = seen_voice_replaces[v_key]
+                errors.append(
+                    f"[{op.id}] 同份補丁重複以 replace_measure_voice 覆寫第 {v_key[0]} 小節聲線 {v_key[1]}"
+                    f"（前次操作：{prev_id}）；若該聲線跨譜表，請合併為單一操作並在各事件指定 staff，避免後者靜默覆寫前者。"
+                )
+            else:
+                seen_voice_replaces[v_key] = op.id
+
+    if errors:
+        return None, PatchApplyReport(
+            status="rejected",
+            patch_sha256=patch_sha,
+            base_musicxml_sha256=base_sha,
+            errors=errors,
             questions_for_human=patch.questions_for_human,
         )
 

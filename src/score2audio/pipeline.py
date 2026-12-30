@@ -437,6 +437,7 @@ def apply_patch_to_job(
     ws: JobWorkspace,
     patch_path: Path,
     *,
+    reference_path: Path | None = None,
     min_confidence: float = 0.85,
     require_human: bool = False,
     enforce_duration: bool = True,
@@ -447,12 +448,19 @@ def apply_patch_to_job(
     if score_path is None or not score_path.is_file():
         raise Score2AudioError(ExitCode.INPUT_ERROR, "工作目錄沒有 active MusicXML。")
 
-    raw_patch = read_json_limited(patch_path, max_bytes=2_000_000)
+    effective_ref = reference_path.resolve() if reference_path is not None else ws.resolve_rel(
+        manifest.reference_path, allow_external=True
+    )
+    if reference_path is not None and not effective_ref.is_file():
+        raise Score2AudioError(ExitCode.INPUT_ERROR, f"找不到指定的對照／盲讀檔：{reference_path}")
+
+    raw_patch = read_json_limited(patch_path, max_bytes=4_000_000)
     new_bytes, apply_report = apply_patch_bytes(
         score_path.read_bytes(),
         raw_patch,
         pdf_path=ws.resolve_rel(manifest.pdf_path, allow_external=True),
-        reference_path=ws.resolve_rel(manifest.reference_path, allow_external=True),
+        reference_path=effective_ref,
+        require_reference_binding=reference_path is not None,
         audit_report_sha256=manifest.latest_audit_sha256,
         min_confidence=min_confidence,
         require_human=require_human,
@@ -484,6 +492,155 @@ def apply_patch_to_job(
     report_path = write_json_atomic(ws.patches_dir / f"patch-r{round_num:03d}-report.json", apply_report)
     ws.save_manifest(manifest)
     return apply_report, report_path
+
+
+def apply_patches_to_job(
+    ws: JobWorkspace,
+    patch_paths: list[Path],
+    *,
+    reference_path: Path | None = None,
+    min_confidence: float = 0.85,
+    require_human: bool = False,
+    enforce_duration: bool = True,
+) -> tuple[PatchApplyReport, Path]:
+    """Validate and atomically apply one or more patch files sequentially against the active score."""
+    if not patch_paths:
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "至少須提供一份補丁檔案。")
+    if len(patch_paths) == 1:
+        return apply_patch_to_job(
+            ws,
+            patch_paths[0],
+            reference_path=reference_path,
+            min_confidence=min_confidence,
+            require_human=require_human,
+            enforce_duration=enforce_duration,
+        )
+
+    manifest = ws.load_manifest()
+    score_path = ws.resolve_internal(manifest.active_musicxml)
+    if score_path is None or not score_path.is_file():
+        raise Score2AudioError(ExitCode.INPUT_ERROR, "工作目錄沒有 active MusicXML。")
+
+    effective_ref = reference_path.resolve() if reference_path is not None else ws.resolve_rel(
+        manifest.reference_path, allow_external=True
+    )
+    if reference_path is not None and not effective_ref.is_file():
+        raise Score2AudioError(ExitCode.INPUT_ERROR, f"找不到指定的對照／盲讀檔：{reference_path}")
+
+    initial_bytes = score_path.read_bytes()
+    initial_sha = sha256_bytes(initial_bytes)
+    cur_bytes = initial_bytes
+    pdf_resolved = ws.resolve_rel(manifest.pdf_path, allow_external=True)
+
+    raw_patches: list[dict] = []
+    applied_ids: list[str] = []
+    deferred_ids: list[str] = []
+    questions = []
+    all_errors: list[str] = []
+    seen_voice_replaces: dict[tuple[int, str], str] = {}
+    any_applied = False
+
+    for batch_idx, p_path in enumerate(patch_paths, 1):
+        raw_patch = read_json_limited(p_path, max_bytes=4_000_000)
+        raw_patches.append(raw_patch)
+
+        # Cross-batch duplicate (measure, voice) replace_measure_voice guard
+        for raw_op in raw_patch.get("operations", []) if isinstance(raw_patch, dict) else []:
+            if not isinstance(raw_op, dict) or raw_op.get("op") != "replace_measure_voice":
+                continue
+            conf = raw_op.get("confidence", 0.0)
+            if require_human or (isinstance(conf, (int, float)) and conf < min_confidence):
+                continue
+            tgt = raw_op.get("target") or {}
+            if isinstance(tgt, dict) and tgt.get("measure") is not None:
+                v_key = (int(tgt["measure"]), str(tgt.get("voice") or "1").strip())
+                op_id = str(raw_op.get("id") or f"batch{batch_idx}")
+                if v_key in seen_voice_replaces:
+                    all_errors.append(
+                        f"[batch {batch_idx}:{op_id}] 跨批次重複以 replace_measure_voice 覆寫第 {v_key[0]} 小節聲線 {v_key[1]}"
+                        f"（前次操作：{seen_voice_replaces[v_key]}）；請合併為單一操作避免後者覆寫前者。"
+                    )
+                else:
+                    seen_voice_replaces[v_key] = f"batch {batch_idx}:{op_id}"
+
+        if all_errors:
+            break
+
+        next_bytes, rep = apply_patch_bytes(
+            cur_bytes,
+            raw_patch,
+            pdf_path=pdf_resolved,
+            reference_path=effective_ref,
+            require_reference_binding=reference_path is not None,
+            audit_report_sha256=manifest.latest_audit_sha256,
+            accepted_base_sha256s={initial_sha},
+            min_confidence=min_confidence,
+            require_human=require_human,
+            enforce_duration_conservation=enforce_duration,
+        )
+        questions.extend(rep.questions_for_human)
+        deferred_ids.extend(rep.deferred_operation_ids)
+        if rep.status == "rejected":
+            all_errors.extend(f"[batch {batch_idx}:{p_path.name}] {err}" for err in rep.errors)
+            break
+        if next_bytes is not None and rep.status == "applied":
+            cur_bytes = next_bytes
+            applied_ids.extend(rep.applied_operation_ids)
+            any_applied = True
+
+    batch_sha = sha256_bytes(
+        json.dumps(raw_patches, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    )
+    round_num = manifest.ai_patch_rounds + 1
+    for b_idx, raw_p in enumerate(raw_patches, 1):
+        write_json_atomic(ws.patches_dir / f"patch-r{round_num:03d}-b{b_idx:02d}.json", raw_p)
+
+    if all_errors:
+        combined = PatchApplyReport(
+            status="rejected",
+            patch_sha256=batch_sha,
+            base_musicxml_sha256=initial_sha,
+            errors=all_errors,
+            questions_for_human=questions,
+        )
+        report_path = write_json_atomic(ws.patches_dir / f"patch-r{round_num:03d}-report.json", combined)
+        ws.save_manifest(manifest)
+        return combined, report_path
+
+    if not any_applied:
+        combined = PatchApplyReport(
+            status="deferred_to_human",
+            patch_sha256=batch_sha,
+            base_musicxml_sha256=initial_sha,
+            deferred_operation_ids=deferred_ids,
+            questions_for_human=questions,
+        )
+        manifest.state = "NEEDS_HUMAN_REVIEW"
+        report_path = write_json_atomic(ws.patches_dir / f"patch-r{round_num:03d}-report.json", combined)
+        ws.save_manifest(manifest)
+        return combined, report_path
+
+    out_path, out_sha = ws.save_version(manifest, cur_bytes, label=f"patched-r{round_num:03d}")
+    diff_data = diff_scores(score_path, out_path)
+    diff_out = write_json_atomic(ws.patches_dir / f"patch-r{round_num:03d}-diff.json", diff_data)
+    combined = PatchApplyReport(
+        status="applied",
+        patch_sha256=batch_sha,
+        base_musicxml_sha256=initial_sha,
+        output_musicxml=str(out_path.relative_to(ws.root)),
+        output_musicxml_sha256=out_sha,
+        applied_operation_ids=applied_ids,
+        deferred_operation_ids=deferred_ids,
+        questions_for_human=questions,
+        diff_report=str(diff_out.relative_to(ws.root)),
+        changed_measures=list(diff_data["changed_measures"]),
+        diff_summary=dict(diff_data["summary"]),
+    )
+    manifest.ai_patch_rounds = round_num
+    manifest.state = "NEEDS_HUMAN_REVIEW" if (deferred_ids or questions) else "PATCH_VALIDATED"
+    report_path = write_json_atomic(ws.patches_dir / f"patch-r{round_num:03d}-report.json", combined)
+    ws.save_manifest(manifest)
+    return combined, report_path
 
 
 def _resolve_version_spec(ws: JobWorkspace, spec: str | Path | None) -> Path | None:
