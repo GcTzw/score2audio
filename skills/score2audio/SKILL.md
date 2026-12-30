@@ -128,6 +128,7 @@ Run this step by default for full-fidelity PDF conversions; skip it ONLY when th
    score2audio render "<job_dir>" --format mp3 --strict --oracle "<ref_dir>/oracle.json" --json
    ```
 4. **No reverse contamination:** If `oracle compare` reports `playback_mismatch`, NEVER feed `comparison.json` or candidate MIDI back to the blind-reader subagent to "adjust the reference" toward the candidate. Inspect `comparison.html` against the original source crop: either patch `<job_dir>` if the candidate score is wrong, or ask the user to adjudicate/confirm the measure if the reading itself has a typo.
+5. **Separate repair basis from final verification oracle (no shared blind spots):** If an `independent_ai` reading was used to generate repair patches for `<job_dir>`, that reading becomes a **repair basis** and MUST NOT be reused to claim final independent verification (shared misreadings — such as inner-voice echo notes, in-measure ties, hollow half/dotted-half noteheads, or sustained notes beneath rests — will report false "0 diff"). Final independent verification must come from a separate blind reader who did not participate in patching (or human confirmation), explicitly checking per voice: hollow noteheads, in-measure ties, sustained tones under rests, and release timestamps.
 
 ## Final Report Format to User
 Always state clearly:
