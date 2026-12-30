@@ -19,6 +19,7 @@ from score2audio.models import (
 from score2audio.pipeline import (
     ack_warning_in_job,
     apply_patch_to_job,
+    apply_patches_to_job,
     audit_job,
     clear_review_acks_in_job,
     diff_job,
@@ -87,7 +88,14 @@ def oracle_import(root: Path, reading: Path, as_json: bool) -> None:
 @click.option("--json", "as_json", is_flag=True)
 def oracle_audit(root: Path, measure: tuple[int, ...], as_json: bool) -> None:
     """Check coverage, confidence, rhythm and ties."""
-    report = oracle_builder.audit(oracle_builder.load_reading(root), set(measure))
+    pointer = root / "current.json"
+    snapshot = read_json_limited(pointer) if pointer.is_file() else None
+    report = oracle_builder.audit(oracle_builder.load_reading(root, snapshot=snapshot), set(measure))
+    if isinstance(snapshot, dict):
+        if snapshot.get("sha256"):
+            report["reading_sha256"] = snapshot["sha256"]
+        if snapshot.get("revision") is not None:
+            report["revision"] = snapshot["revision"]
     _emit(report, as_json)
     if report["status"] != "ready":
         sys.exit(ExitCode.AUDIT_OR_OMR_BLOCKED)
@@ -365,24 +373,40 @@ def pack(
 
 @cli.command("apply")
 @click.argument("job_dir", type=click.Path(path_type=Path))
-@click.option("--patch", "patch_path", type=click.Path(path_type=Path), required=True)
+@click.option(
+    "--patch",
+    "patch_paths",
+    type=click.Path(path_type=Path),
+    multiple=True,
+    required=True,
+    help="Patch JSON path(s); repeat --patch to validate and apply multiple batches atomically.",
+)
+@click.option(
+    "--reference",
+    "reference_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Optional independent reading/oracle/reference JSON whose SHA-256 must match bindings.reference_sha256.",
+)
 @click.option("--min-confidence", type=float, default=0.85, show_default=True)
 @click.option("--require-human", is_flag=True, help="Defer all operations to human review.")
 @click.option("--no-duration-check", is_flag=True, help="Skip strict measure duration conservation check.")
 @click.option("--json", "as_json", is_flag=True)
 def apply_cmd(
     job_dir: Path,
-    patch_path: Path,
+    patch_paths: tuple[Path, ...],
+    reference_path: Path | None,
     min_confidence: float,
     require_human: bool,
     no_duration_check: bool,
     as_json: bool,
 ) -> None:
-    """Stage 4: Validate and atomically apply a score-patch-v1 (or legacy tempo patch)."""
+    """Stage 4: Validate and atomically apply one or more score-patch-v1 files (or legacy tempo patch)."""
     ws = JobWorkspace(job_dir)
-    rep, rep_path = apply_patch_to_job(
+    rep, rep_path = apply_patches_to_job(
         ws,
-        patch_path,
+        list(patch_paths),
+        reference_path=reference_path,
         min_confidence=min_confidence,
         require_human=require_human,
         enforce_duration=not no_duration_check,

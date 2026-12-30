@@ -176,8 +176,10 @@ def import_reading(root: Path, file: Path) -> dict:
         write_json_atomic(dest, payload)
         if dest.stat().st_size > 5_000_000:
             raise ValueError("讀譜版本超過 5 MB。")
-        meta = {"revision": revision, "sha256": sha256_file(dest), "created": utc_now_iso(),
-                "author": reading.author, "source": reading.source, "parent": previous.get("sha256")}
+        digest = sha256_file(dest)
+        meta = {"revision": revision, "sha256": digest, "reading_sha256": digest, "path": str(dest),
+                "created": utc_now_iso(), "author": reading.author, "source": reading.source,
+                "parent": previous.get("sha256")}
         write_json_atomic(pointer, meta)
         return meta
     finally:
